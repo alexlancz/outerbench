@@ -15,6 +15,8 @@ using Microsoft.Win32.SafeHandles;
 //     <sizeGB>      test file size, e.g. 5
 //     --max-lcn N   only accept free runs starting within the first N% of the volume (default 20)
 //     --lcn HEX     force target start LCN
+//     --runs N      measured runs per test (default 5; one warm-up run is discarded,
+//                   min and max are dropped before averaging when N >= 3)
 //     --scan        only print free-space layout, no writes (still needs admin for the bitmap)
 //     --keep        keep the test file
 //
@@ -158,6 +160,7 @@ class OuterBench
         Console.WriteLine("  <sizeGB>      test file size in GB, e.g. 5");
         Console.WriteLine("  --max-lcn N   only accept free runs starting within the first N% of the volume (default 20)");
         Console.WriteLine("  --lcn HEX     force target start LCN");
+        Console.WriteLine("  --runs N      measured runs per test (default 5; warm-up discarded, min/max dropped)");
         Console.WriteLine("  --scan        only report free-space layout, do not write");
         Console.WriteLine("  --keep        keep the test file");
         Console.WriteLine();
@@ -337,11 +340,12 @@ class OuterBench
         Marshal.FreeHGlobal(outb);
     }
 
-    static void WriteTest(string path, long size, int block, int qd, string label)
+    static double WriteStreamsRun(string path, long size, int block, int qd)
     {
         long region = size / qd / block * block;
-        long total = 0;
-        Stopwatch sw = Stopwatch.StartNew();
+        IntPtr[] bufs = new IntPtr[qd];
+        for (int t = 0; t < qd; t++) bufs[t] = Alloc(block);
+        long[] doneArr = new long[qd];
         Thread[] ts = new Thread[qd];
         for (int t = 0; t < qd; t++)
         {
@@ -349,41 +353,57 @@ class OuterBench
             ts[t] = new Thread(delegate()
             {
                 SafeFileHandle h = null;
-                IntPtr buf = IntPtr.Zero;
                 try
                 {
                     h = Open(path, GENERIC_WRITE, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH);
-                    buf = Alloc(block);
                     Seek(h, (long)idx * region);
                     long done = 0;
                     uint wrote = 0;
                     while (done < region)
                     {
                         int n = (int)Math.Min((long)block, region - done);
-                        if (!WriteFile(h, buf, (uint)n, out wrote, IntPtr.Zero)) break;
+                        if (!WriteFile(h, bufs[idx], (uint)n, out wrote, IntPtr.Zero)) break;
                         if (wrote == 0) break;
                         done += wrote;
                     }
-                    Interlocked.Add(ref totalBytes, done);
+                    doneArr[idx] = done;
                 }
                 catch (Exception e) { Console.WriteLine("  err: " + e.Message); }
                 finally
                 {
-                    if (buf != IntPtr.Zero) VirtualFree(buf, UIntPtr.Zero, MEM_RELEASE);
                     if (h != null) h.Close();
                 }
             });
-            ts[t].Start();
         }
+        Stopwatch sw = Stopwatch.StartNew();
+        foreach (Thread t in ts) t.Start();
         foreach (Thread t in ts) t.Join();
         sw.Stop();
-        double mb = Interlocked.Exchange(ref totalBytes, 0) / 1048576.0;
-        Console.WriteLine("  {0,-14} 1MB block, qd={1,-3} {2,8:F1} MB/s", label, qd, mb / sw.Elapsed.TotalSeconds);
+        for (int t = 0; t < qd; t++) VirtualFree(bufs[t], UIntPtr.Zero, MEM_RELEASE);
+        long total = 0;
+        for (int t = 0; t < qd; t++) total += doneArr[t];
+        return total / 1048576.0 / sw.Elapsed.TotalSeconds;
     }
 
-    static long totalBytes;
+    static void Measure(string label, int qd, int runs, Func<double> run)
+    {
+        run();
+        double[] vals = new double[runs];
+        for (int i = 0; i < runs; i++) vals[i] = run();
+        double result;
+        if (runs == 1) result = vals[0];
+        else if (runs == 2) result = (vals[0] + vals[1]) / 2.0;
+        else
+        {
+            Array.Sort(vals);
+            double sum = 0;
+            for (int i = 1; i < runs - 1; i++) sum += vals[i];
+            result = sum / (runs - 2);
+        }
+        Console.WriteLine("  {0,-14} 1MB block, qd={1,-3} {2,8:F1} MB/s", label, qd, result);
+    }
 
-    static void OverlappedRead(string path, long start, long bytes, int block, int qd, string label)
+    static double OverlappedReadRun(string path, long start, long bytes, int block, int qd)
     {
         SafeFileHandle h = Open(path, GENERIC_READ, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
         int ovSize = Marshal.SizeOf(typeof(OVERLAPPED));
@@ -432,11 +452,10 @@ class OuterBench
         for (int i = 0; i < qd; i++) { CloseHandle(evs[i]); VirtualFree(bufs[i], UIntPtr.Zero, MEM_RELEASE); }
         Marshal.FreeHGlobal(ovMem);
         h.Close();
-        Console.WriteLine("  {0,-14} 1MB block, qd={1,-3} {2,8:F1} MB/s", label, qd,
-            total / 1048576.0 / sw.Elapsed.TotalSeconds);
+        return total / 1048576.0 / sw.Elapsed.TotalSeconds;
     }
 
-    static void OverlappedWrite(string path, long start, long bytes, int block, int qd, string label)
+    static double OverlappedWriteRun(string path, long start, long bytes, int block, int qd)
     {
         SafeFileHandle h = Open(path, GENERIC_WRITE, OPEN_EXISTING,
             FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OVERLAPPED);
@@ -486,8 +505,7 @@ class OuterBench
         for (int i = 0; i < qd; i++) { CloseHandle(evs[i]); VirtualFree(bufs[i], UIntPtr.Zero, MEM_RELEASE); }
         Marshal.FreeHGlobal(ovMem);
         h.Close();
-        Console.WriteLine("  {0,-14} 1MB block, qd={1,-3} {2,8:F1} MB/s", label, qd,
-            total / 1048576.0 / sw.Elapsed.TotalSeconds);
+        return total / 1048576.0 / sw.Elapsed.TotalSeconds;
     }
 
     static void Main(string[] args)
@@ -498,6 +516,7 @@ class OuterBench
         if (!drive.EndsWith(":")) drive += ":";
         double gb = double.Parse(args[1]);
         double maxPct = 20;
+        int runCount = 5;
         bool keep = false;
         bool scanOnly = false;
         long forceLcn = -1;
@@ -507,9 +526,11 @@ class OuterBench
             if (args[i] == "--max-lcn") maxPct = double.Parse(args[++i]);
             else if (args[i] == "--keep") keep = true;
             else if (args[i] == "--scan") scanOnly = true;
+            else if (args[i] == "--runs") runCount = int.Parse(args[++i]);
             else if (args[i] == "--lcn") forceLcn = Convert.ToInt64(args[++i], 16);
             else { Console.WriteLine("unknown option: " + args[i]); return; }
         }
+        if (runCount < 1) { Console.WriteLine("--runs must be >= 1"); return; }
 
         string vol = @"\\.\" + drive;
         string root = drive + @"\";
@@ -608,13 +629,13 @@ class OuterBench
         Console.WriteLine();
 
         Console.WriteLine("Write (unbuffered, write-through):");
-        WriteTest(file, size, 1 << 20, 1, "WRITE streams");
-        WriteTest(file, size, 1 << 20, 8, "WRITE streams");
-        OverlappedWrite(file, 0, size, 1 << 20, 8, "WRITE contig");
+        Measure("WRITE streams", 1, runCount, delegate { return WriteStreamsRun(file, size, 1 << 20, 1); });
+        //Measure("WRITE streams", 8, runCount, delegate { return WriteStreamsRun(file, size, 1 << 20, 8); });
+        Measure("WRITE contig", 8, runCount, delegate { return OverlappedWriteRun(file, 0, size, 1 << 20, 8); });
         Thread.Sleep(2000);
         Console.WriteLine("Read (unbuffered, overlapped):");
-        OverlappedRead(file, 0, size, 1 << 20, 1, "READ");
-        OverlappedRead(file, 0, size, 1 << 20, 8, "READ");
+        Measure("READ", 1, runCount, delegate { return OverlappedReadRun(file, 0, size, 1 << 20, 1); });
+        Measure("READ", 8, runCount, delegate { return OverlappedReadRun(file, 0, size, 1 << 20, 8); });
 
         vh.Close();
         if (keep) Console.WriteLine("Test file kept: " + file);
