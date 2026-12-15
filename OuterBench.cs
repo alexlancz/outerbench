@@ -1,0 +1,623 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+// outerbench - create a contiguous test file in the outermost free area of a volume
+// and measure sequential read/write speed with unbuffered I/O.
+//
+// Usage:
+//   outerbench <drive> <sizeGB> [options]
+//     <drive>       E: or E:\
+//     <sizeGB>      test file size, e.g. 5
+//     --max-lcn N   only accept free runs starting within the first N% of the volume (default 20)
+//     --lcn HEX     force target start LCN
+//     --scan        only print free-space layout, no writes (still needs admin for the bitmap)
+//     --keep        keep the test file
+//
+// Requires administrator privileges.
+
+class OuterBench
+{
+    const uint GENERIC_READ = 0x80000000;
+    const uint GENERIC_WRITE = 0x40000000;
+    const uint FILE_SHARE_READ = 1;
+    const uint FILE_SHARE_WRITE = 2;
+    const uint CREATE_ALWAYS = 2;
+    const uint OPEN_EXISTING = 3;
+    const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+    const uint FILE_FLAG_NO_BUFFERING = 0x20000000;
+    const uint FILE_FLAG_WRITE_THROUGH = 0x80000000;
+    const uint FILE_FLAG_OVERLAPPED = 0x40000000;
+    const uint MEM_COMMIT = 0x1000;
+    const uint MEM_RESERVE = 0x2000;
+    const uint PAGE_READWRITE = 0x04;
+    const uint MEM_RELEASE = 0x8000;
+    const int ERROR_MORE_DATA = 234;
+
+    const uint FSCTL_GET_VOLUME_BITMAP = 0x0009006F;
+    const uint FSCTL_GET_RETRIEVAL_POINTERS = 0x00090073;
+    const uint FSCTL_MOVE_FILE = 0x00090074;
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sec,
+        uint disp, uint flags, IntPtr tmpl);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadFile(SafeFileHandle h, IntPtr buf, uint n, out uint read, IntPtr ov);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool WriteFile(SafeFileHandle h, IntPtr buf, uint n, out uint written, IntPtr ov);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFilePointerEx(SafeFileHandle h, long dist, out long np, uint method);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetEndOfFile(SafeFileHandle h);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileSizeEx(SafeFileHandle h, out long size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr VirtualAlloc(IntPtr addr, UIntPtr size, uint type, uint prot);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool VirtualFree(IntPtr addr, UIntPtr size, uint type);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle h, uint code, IntPtr inBuf, uint inSize,
+        IntPtr outBuf, uint outSize, out uint ret, IntPtr ov);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool GetDiskFreeSpaceW(string root, out uint spc, out uint bps,
+        out uint freeClusters, out uint totalClusters);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool GetDiskFreeSpaceExW(string root, out ulong freeAvail,
+        out ulong totalBytes, out ulong totalFree);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateEventW(IntPtr sec, bool manual, bool initial, IntPtr name);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ResetEvent(IntPtr h);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr h);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern uint WaitForMultipleObjects(uint count, IntPtr[] handles, bool waitAll, uint ms);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetOverlappedResult(SafeFileHandle h, ref OVERLAPPED ov, out uint transferred, bool wait);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct OVERLAPPED
+    {
+        public IntPtr Internal;
+        public IntPtr InternalHigh;
+        public int Offset;
+        public int OffsetHigh;
+        public IntPtr hEvent;
+    }
+
+    class Extent
+    {
+        public long Vcn;
+        public long Lcn;
+        public long Len;
+    }
+
+    class RunTracker
+    {
+        public long Start = -1;
+        public long Len;
+        public long BestLcn = -1;
+        public long BestLen;
+        public List<long[]> Runs = new List<long[]>();
+        long minClusters, maxLcn, reportMin;
+        int maxRuns;
+        public bool StopWhenFound;
+        public bool Done;
+
+        public RunTracker(long minC, long maxL, long repMin, int maxR, bool stop)
+        {
+            minClusters = minC; maxLcn = maxL; reportMin = repMin; maxRuns = maxR; StopWhenFound = stop;
+        }
+
+        public void Free(long lcn, long count)
+        {
+            if (Len == 0) Start = lcn;
+            Len += count;
+            if (StopWhenFound && BestLcn < 0 && Len >= minClusters && Start <= maxLcn)
+            {
+                BestLcn = Start; BestLen = Len; Done = true;
+            }
+        }
+
+        public void Cut()
+        {
+            if (Len > 0)
+            {
+                if (BestLcn < 0 && Len >= minClusters && Start <= maxLcn) { BestLcn = Start; BestLen = Len; }
+                if (Len >= reportMin && Runs.Count < maxRuns) Runs.Add(new long[] { Start, Len });
+            }
+            Len = 0; Start = -1;
+        }
+    }
+
+    static void Usage()
+    {
+        Console.WriteLine("outerbench - create a contiguous test file in the outermost free area and measure read/write speed");
+        Console.WriteLine();
+        Console.WriteLine("Usage: outerbench <drive> <sizeGB> [options]");
+        Console.WriteLine("  <drive>       E:  or  E:\\");
+        Console.WriteLine("  <sizeGB>      test file size in GB, e.g. 5");
+        Console.WriteLine("  --max-lcn N   only accept free runs starting within the first N% of the volume (default 20)");
+        Console.WriteLine("  --lcn HEX     force target start LCN");
+        Console.WriteLine("  --scan        only report free-space layout, do not write");
+        Console.WriteLine("  --keep        keep the test file");
+        Console.WriteLine();
+        Console.WriteLine("Requires administrator privileges.");
+    }
+
+    static SafeFileHandle Open(string path, uint access, uint disp, uint flags)
+    {
+        SafeFileHandle h = CreateFileW(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero,
+            disp, FILE_ATTRIBUTE_NORMAL | flags, IntPtr.Zero);
+        if (h.IsInvalid)
+            throw new Exception(string.Format("open {0} failed: {1}", path, Marshal.GetLastWin32Error()));
+        return h;
+    }
+
+    static void Seek(SafeFileHandle h, long pos)
+    {
+        long np;
+        if (!SetFilePointerEx(h, pos, out np, 0))
+            throw new Exception("SetFilePointerEx failed: " + Marshal.GetLastWin32Error());
+    }
+
+    static IntPtr Alloc(int block)
+    {
+        IntPtr p = VirtualAlloc(IntPtr.Zero, (UIntPtr)block, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (p == IntPtr.Zero) throw new Exception("VirtualAlloc failed");
+        for (int i = 0; i < block; i += 8)
+            Marshal.WriteInt64(p, i, unchecked((long)0xA5A5A5A5A5A5A5A5));
+        return p;
+    }
+
+    static void CreateSized(string path, long size)
+    {
+        SafeFileHandle h = Open(path, GENERIC_WRITE, CREATE_ALWAYS, 0);
+        Seek(h, size);
+        if (!SetEndOfFile(h)) throw new Exception("SetEndOfFile failed: " + Marshal.GetLastWin32Error());
+        h.Close();
+    }
+
+    static List<Extent> GetExtents(SafeFileHandle fh, long clusterSize)
+    {
+        long fsize;
+        GetFileSizeEx(fh, out fsize);
+        long fileClusters = (fsize + clusterSize - 1) / clusterSize;
+
+        List<Extent> list = new List<Extent>();
+        IntPtr inb = Marshal.AllocHGlobal(8);
+        IntPtr outb = Marshal.AllocHGlobal(65536);
+        long vcn = 0;
+        while (true)
+        {
+            Marshal.WriteInt64(inb, 0, vcn);
+            uint ret;
+            if (!DeviceIoControl(fh, FSCTL_GET_RETRIEVAL_POINTERS, inb, 8, outb, 65536, out ret, IntPtr.Zero))
+                break;
+            uint cnt = (uint)Marshal.ReadInt32(outb, 0);
+            long cur = Marshal.ReadInt64(outb, 8);
+            if (cnt == 0) break;
+            for (int i = 0; i < cnt; i++)
+            {
+                long next = Marshal.ReadInt64(outb, 16 + i * 16);
+                long lcn = Marshal.ReadInt64(outb, 24 + i * 16);
+                if (next == 0 || next > fileClusters) next = fileClusters;
+                Extent e = new Extent();
+                e.Vcn = cur;
+                e.Lcn = lcn;
+                e.Len = next - cur;
+                if (e.Len > 0) list.Add(e);
+                cur = next;
+                if (cur >= fileClusters) { Marshal.FreeHGlobal(inb); Marshal.FreeHGlobal(outb); return list; }
+            }
+            vcn = cur;
+        }
+        Marshal.FreeHGlobal(inb);
+        Marshal.FreeHGlobal(outb);
+        return list;
+    }
+
+    static bool MoveExtents(SafeFileHandle vh, SafeFileHandle fh, List<Extent> exts, long baseLcn)
+    {
+        bool ok = true;
+        foreach (Extent e in exts)
+        {
+            if (e.Lcn < 0) continue;
+            IntPtr mv = Marshal.AllocHGlobal(32);
+            for (int k = 0; k < 32; k += 8) Marshal.WriteInt64(mv, k, 0);
+            Marshal.WriteIntPtr(mv, 0, fh.DangerousGetHandle());
+            Marshal.WriteInt64(mv, 8, e.Vcn);
+            Marshal.WriteInt64(mv, 16, baseLcn + e.Vcn);
+            Marshal.WriteInt32(mv, 24, (int)e.Len);
+            uint br;
+            if (!DeviceIoControl(vh, FSCTL_MOVE_FILE, mv, 32, IntPtr.Zero, 0, out br, IntPtr.Zero))
+            {
+                Console.WriteLine("  move vcn=0x{0:X} -> lcn=0x{1:X} len=0x{2:X} failed: {3}",
+                    e.Vcn, baseLcn + e.Vcn, e.Len, Marshal.GetLastWin32Error());
+                ok = false;
+            }
+            Marshal.FreeHGlobal(mv);
+        }
+        return ok;
+    }
+
+    static void ScanBitmap(SafeFileHandle vh, long totalClusters, long clusterSize,
+        long minClusters, long maxLcn, int maxRuns, bool stopWhenFound, bool collectRuns,
+        out long bestLcn, out long bestLen, out List<long[]> runs)
+    {
+        const int outSize = 16 + (4 << 20);
+        IntPtr inb = Marshal.AllocHGlobal(8);
+        IntPtr outb = Marshal.AllocHGlobal(outSize);
+        long reportMin = Math.Max(1, (1L << 30) / clusterSize);
+        RunTracker t = new RunTracker(minClusters, maxLcn, collectRuns ? reportMin : long.MaxValue,
+            maxRuns, stopWhenFound);
+
+        Marshal.WriteInt64(inb, 0, 0);
+        uint r0;
+        bool ok0 = DeviceIoControl(vh, FSCTL_GET_VOLUME_BITMAP, inb, 8, outb, outSize, out r0, IntPtr.Zero);
+        if (!ok0 && Marshal.GetLastWin32Error() != ERROR_MORE_DATA)
+        {
+            Console.WriteLine("FSCTL_GET_VOLUME_BITMAP failed: {0} (run as administrator)", Marshal.GetLastWin32Error());
+            bestLcn = -1; bestLen = 0; runs = t.Runs;
+            Marshal.FreeHGlobal(inb); Marshal.FreeHGlobal(outb);
+            return;
+        }
+        // LCN 0 always holds the NTFS boot sector, so calibrate the bit meaning.
+        bool oneMeansUsed = (Marshal.ReadByte(outb, 16) & 1) == 1;
+        byte freeByte = oneMeansUsed ? (byte)0x00 : (byte)0xFF;
+        byte usedByte = oneMeansUsed ? (byte)0xFF : (byte)0x00;
+
+        long lcn = 0;
+        bool first = true;
+        while (lcn < totalClusters && !t.Done)
+        {
+            Marshal.WriteInt64(inb, 0, lcn);
+            uint ret;
+            bool ok = DeviceIoControl(vh, FSCTL_GET_VOLUME_BITMAP, inb, 8, outb, outSize, out ret, IntPtr.Zero);
+            int err = Marshal.GetLastWin32Error();
+            if (!ok && err != ERROR_MORE_DATA) break;
+            long bStart = Marshal.ReadInt64(outb, 0);
+            long reportedBits = Marshal.ReadInt64(outb, 8);
+            long avail = outSize - 16;
+            long bitmapBytes = (reportedBits + 7) / 8;
+            if (first)
+            {
+                Console.WriteLine("  [bitmap] {0:N1} MB total, reading {1:N1} MB per chunk",
+                    bitmapBytes / 1048576.0, avail / 1048576.0);
+                first = false;
+            }
+            if (bitmapBytes <= 0) break;
+            if (bitmapBytes > avail) bitmapBytes = avail;
+            long bSize = bitmapBytes;
+            byte[] buf = new byte[bSize];
+            Marshal.Copy((IntPtr)((long)outb + 16), buf, 0, (int)bSize);
+            for (long i = 0; i < bSize && !t.Done; i++)
+            {
+                byte b = buf[i];
+                long baseC = bStart + i * 8;
+                if (baseC >= totalClusters) break;
+                if (b == freeByte) { t.Free(baseC, 8); continue; }
+                if (b == usedByte) { t.Cut(); continue; }
+                for (int bit = 0; bit < 8; bit++)
+                {
+                    long c = baseC + bit;
+                    if (c >= totalClusters) break;
+                    bool used = (((b >> bit) & 1) == 1) == oneMeansUsed;
+                    if (used) t.Cut(); else t.Free(c, 1);
+                }
+            }
+            long nextLcn = bStart + bSize * 8;
+            if (nextLcn <= lcn) break;
+            lcn = nextLcn;
+        }
+        t.Cut();
+        bestLcn = t.BestLcn;
+        bestLen = t.BestLen;
+        runs = t.Runs;
+        Marshal.FreeHGlobal(inb);
+        Marshal.FreeHGlobal(outb);
+    }
+
+    static void WriteTest(string path, long size, int block, int qd, string label)
+    {
+        long region = size / qd / block * block;
+        long total = 0;
+        Stopwatch sw = Stopwatch.StartNew();
+        Thread[] ts = new Thread[qd];
+        for (int t = 0; t < qd; t++)
+        {
+            int idx = t;
+            ts[t] = new Thread(delegate()
+            {
+                SafeFileHandle h = null;
+                IntPtr buf = IntPtr.Zero;
+                try
+                {
+                    h = Open(path, GENERIC_WRITE, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH);
+                    buf = Alloc(block);
+                    Seek(h, (long)idx * region);
+                    long done = 0;
+                    uint wrote = 0;
+                    while (done < region)
+                    {
+                        int n = (int)Math.Min((long)block, region - done);
+                        if (!WriteFile(h, buf, (uint)n, out wrote, IntPtr.Zero)) break;
+                        if (wrote == 0) break;
+                        done += wrote;
+                    }
+                    Interlocked.Add(ref totalBytes, done);
+                }
+                catch (Exception e) { Console.WriteLine("  err: " + e.Message); }
+                finally
+                {
+                    if (buf != IntPtr.Zero) VirtualFree(buf, UIntPtr.Zero, MEM_RELEASE);
+                    if (h != null) h.Close();
+                }
+            });
+            ts[t].Start();
+        }
+        foreach (Thread t in ts) t.Join();
+        sw.Stop();
+        double mb = Interlocked.Exchange(ref totalBytes, 0) / 1048576.0;
+        Console.WriteLine("  {0,-14} 1MB block, qd={1,-3} {2,8:F1} MB/s", label, qd, mb / sw.Elapsed.TotalSeconds);
+    }
+
+    static long totalBytes;
+
+    static void OverlappedRead(string path, long start, long bytes, int block, int qd, string label)
+    {
+        SafeFileHandle h = Open(path, GENERIC_READ, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
+        int ovSize = Marshal.SizeOf(typeof(OVERLAPPED));
+        int offOffset = (int)Marshal.OffsetOf(typeof(OVERLAPPED), "Offset");
+        int offOffsetHigh = (int)Marshal.OffsetOf(typeof(OVERLAPPED), "OffsetHigh");
+        int offEvent = (int)Marshal.OffsetOf(typeof(OVERLAPPED), "hEvent");
+        IntPtr ovMem = Marshal.AllocHGlobal(ovSize * qd);
+        IntPtr[] bufs = new IntPtr[qd];
+        IntPtr[] evs = new IntPtr[qd];
+        for (int i = 0; i < qd; i++)
+        {
+            bufs[i] = Alloc(block);
+            evs[i] = CreateEventW(IntPtr.Zero, true, false, IntPtr.Zero);
+            IntPtr p = (IntPtr)((long)ovMem + (long)i * ovSize);
+            for (int k = 0; k < ovSize; k += 8) Marshal.WriteInt64(p, k, 0);
+            Marshal.WriteIntPtr(p, offEvent, evs[i]);
+        }
+
+        long total = 0;
+        long pos = start;
+        long limit = start + bytes - (long)qd * block;
+        Stopwatch sw = Stopwatch.StartNew();
+        while (pos <= limit)
+        {
+            for (int i = 0; i < qd; i++)
+            {
+                ResetEvent(evs[i]);
+                long off = pos + (long)i * block;
+                IntPtr p = (IntPtr)((long)ovMem + (long)i * ovSize);
+                Marshal.WriteInt32(p, offOffset, (int)(off & 0xFFFFFFFF));
+                Marshal.WriteInt32(p, offOffsetHigh, (int)(off >> 32));
+                uint got;
+                ReadFile(h, bufs[i], (uint)block, out got, p);
+            }
+            WaitForMultipleObjects((uint)qd, evs, true, 0xFFFFFFFF);
+            for (int i = 0; i < qd; i++)
+            {
+                IntPtr p = (IntPtr)((long)ovMem + (long)i * ovSize);
+                OVERLAPPED o = (OVERLAPPED)Marshal.PtrToStructure(p, typeof(OVERLAPPED));
+                uint tr;
+                if (GetOverlappedResult(h, ref o, out tr, false)) total += tr;
+            }
+            pos += (long)qd * block;
+        }
+        sw.Stop();
+        for (int i = 0; i < qd; i++) { CloseHandle(evs[i]); VirtualFree(bufs[i], UIntPtr.Zero, MEM_RELEASE); }
+        Marshal.FreeHGlobal(ovMem);
+        h.Close();
+        Console.WriteLine("  {0,-14} 1MB block, qd={1,-3} {2,8:F1} MB/s", label, qd,
+            total / 1048576.0 / sw.Elapsed.TotalSeconds);
+    }
+
+    static void OverlappedWrite(string path, long start, long bytes, int block, int qd, string label)
+    {
+        SafeFileHandle h = Open(path, GENERIC_WRITE, OPEN_EXISTING,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OVERLAPPED);
+        int ovSize = Marshal.SizeOf(typeof(OVERLAPPED));
+        int offOffset = (int)Marshal.OffsetOf(typeof(OVERLAPPED), "Offset");
+        int offOffsetHigh = (int)Marshal.OffsetOf(typeof(OVERLAPPED), "OffsetHigh");
+        int offEvent = (int)Marshal.OffsetOf(typeof(OVERLAPPED), "hEvent");
+        IntPtr ovMem = Marshal.AllocHGlobal(ovSize * qd);
+        IntPtr[] bufs = new IntPtr[qd];
+        IntPtr[] evs = new IntPtr[qd];
+        for (int i = 0; i < qd; i++)
+        {
+            bufs[i] = Alloc(block);
+            evs[i] = CreateEventW(IntPtr.Zero, true, false, IntPtr.Zero);
+            IntPtr p = (IntPtr)((long)ovMem + (long)i * ovSize);
+            for (int k = 0; k < ovSize; k += 8) Marshal.WriteInt64(p, k, 0);
+            Marshal.WriteIntPtr(p, offEvent, evs[i]);
+        }
+
+        long total = 0;
+        long pos = start;
+        long limit = start + bytes - (long)qd * block;
+        Stopwatch sw = Stopwatch.StartNew();
+        while (pos <= limit)
+        {
+            for (int i = 0; i < qd; i++)
+            {
+                ResetEvent(evs[i]);
+                long off = pos + (long)i * block;
+                IntPtr p = (IntPtr)((long)ovMem + (long)i * ovSize);
+                Marshal.WriteInt32(p, offOffset, (int)(off & 0xFFFFFFFF));
+                Marshal.WriteInt32(p, offOffsetHigh, (int)(off >> 32));
+                uint wrote;
+                WriteFile(h, bufs[i], (uint)block, out wrote, p);
+            }
+            WaitForMultipleObjects((uint)qd, evs, true, 0xFFFFFFFF);
+            for (int i = 0; i < qd; i++)
+            {
+                IntPtr p = (IntPtr)((long)ovMem + (long)i * ovSize);
+                OVERLAPPED o = (OVERLAPPED)Marshal.PtrToStructure(p, typeof(OVERLAPPED));
+                uint tr;
+                if (GetOverlappedResult(h, ref o, out tr, false)) total += tr;
+            }
+            pos += (long)qd * block;
+        }
+        sw.Stop();
+        for (int i = 0; i < qd; i++) { CloseHandle(evs[i]); VirtualFree(bufs[i], UIntPtr.Zero, MEM_RELEASE); }
+        Marshal.FreeHGlobal(ovMem);
+        h.Close();
+        Console.WriteLine("  {0,-14} 1MB block, qd={1,-3} {2,8:F1} MB/s", label, qd,
+            total / 1048576.0 / sw.Elapsed.TotalSeconds);
+    }
+
+    static void Main(string[] args)
+    {
+        if (args.Length < 2) { Usage(); return; }
+
+        string drive = args[0].TrimEnd('\\');
+        if (!drive.EndsWith(":")) drive += ":";
+        double gb = double.Parse(args[1]);
+        double maxPct = 20;
+        bool keep = false;
+        bool scanOnly = false;
+        long forceLcn = -1;
+
+        for (int i = 2; i < args.Length; i++)
+        {
+            if (args[i] == "--max-lcn") maxPct = double.Parse(args[++i]);
+            else if (args[i] == "--keep") keep = true;
+            else if (args[i] == "--scan") scanOnly = true;
+            else if (args[i] == "--lcn") forceLcn = Convert.ToInt64(args[++i], 16);
+            else { Console.WriteLine("unknown option: " + args[i]); return; }
+        }
+
+        string vol = @"\\.\" + drive;
+        string root = drive + @"\";
+
+        uint spc, bps, fc, tc;
+        ulong freeAvail, totalBytesVol, totalFree;
+        if (!GetDiskFreeSpaceW(root, out spc, out bps, out fc, out tc) ||
+            !GetDiskFreeSpaceExW(root, out freeAvail, out totalBytesVol, out totalFree))
+        {
+            Console.WriteLine("cannot query volume: " + Marshal.GetLastWin32Error());
+            return;
+        }
+        long clusterSize = (long)spc * bps;
+        long totalClusters = (long)(totalBytesVol / (ulong)clusterSize);
+        long minClusters = (long)Math.Ceiling(gb * 1024.0 * 1024.0 * 1024.0 / clusterSize);
+
+        Console.WriteLine("Volume {0}  cluster={1:N0} B  total={2:N2} TB  free={3:N2} TB",
+            drive, clusterSize, totalBytesVol / 1e12, totalFree / 1e12);
+        Console.WriteLine("Requested {0} GB = {1:N0} clusters (outer limit: first {2:F0}% of volume)",
+            gb, minClusters, maxPct);
+        Console.WriteLine();
+
+        SafeFileHandle vh;
+        try { vh = Open(vol, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, 0); }
+        catch (Exception e)
+        {
+            Console.WriteLine(e.Message);
+            Console.WriteLine("Run this tool as administrator.");
+            return;
+        }
+
+        long maxLcn = (long)(totalClusters * (maxPct / 100.0));
+        long runLcn, runLen;
+        List<long[]> runs;
+        ScanBitmap(vh, totalClusters, clusterSize, minClusters, maxLcn, 12,
+            !scanOnly, true, out runLcn, out runLen, out runs);
+
+        if (runs.Count > 0)
+        {
+            Console.WriteLine("Largest free runs found (up to 12):");
+            for (int i = 0; i < runs.Count; i++)
+                Console.WriteLine("  LCN 0x{0:X10}  {1,9:N1} GB  at {2,6:F2}% of volume",
+                    runs[i][0], runs[i][1] * (double)clusterSize / 1073741824.0,
+                    runs[i][0] * 100.0 / totalClusters);
+            Console.WriteLine();
+        }
+
+        if (scanOnly)
+        {
+            if (runLcn >= 0)
+                Console.WriteLine("First free run >= {0} GB within {1:F0}%: LCN 0x{2:X} ({3:N1} GB)",
+                    gb, maxPct, runLcn, runLen * (double)clusterSize / 1073741824.0);
+            else
+                Console.WriteLine("No free run >= {0} GB within the first {1:F0}% of the volume.", gb, maxPct);
+            vh.Close();
+            return;
+        }
+
+        long targetLcn;
+        if (forceLcn >= 0) targetLcn = forceLcn;
+        else if (runLcn >= 0) targetLcn = runLcn;
+        else
+        {
+            Console.WriteLine("No free run of {0} GB found within the first {1:F0}% of the volume.", gb, maxPct);
+            Console.WriteLine("Free space around the outer area, or raise --max-lcn (e.g. --max-lcn 100).");
+            vh.Close();
+            return;
+        }
+
+        string file = root + "__outerbench_tmp.bin";
+        if (File.Exists(file)) File.Delete(file);
+        long size = minClusters * clusterSize;
+        CreateSized(file, size);
+
+        SafeFileHandle fh = Open(file, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, 0);
+        List<Extent> exts = GetExtents(fh, clusterSize);
+        int before = exts.Count;
+        MoveExtents(vh, fh, exts, targetLcn);
+        exts = GetExtents(fh, clusterSize);
+        fh.Close();
+
+        bool contiguous = true;
+        long expect = targetLcn;
+        for (int i = 0; i < exts.Count; i++)
+        {
+            if (exts[i].Lcn != expect) { contiguous = false; break; }
+            expect += exts[i].Len;
+        }
+        long startLcn = exts.Count > 0 ? exts[0].Lcn : -1;
+
+        Console.WriteLine("Test file: {0}  {1:N0} MB", file, size / 1048576);
+        Console.WriteLine("Placement: LCN 0x{0:X}  ({1:F2}% of volume)  extents {2} -> {3}  physically contiguous: {4}",
+            startLcn, startLcn * 100.0 / totalClusters, before, exts.Count, contiguous);
+        if (!contiguous)
+            Console.WriteLine("WARNING: file is not contiguous; the numbers below are a lower bound.");
+        Console.WriteLine();
+
+        Console.WriteLine("Write (unbuffered, write-through):");
+        WriteTest(file, size, 1 << 20, 1, "WRITE streams");
+        WriteTest(file, size, 1 << 20, 8, "WRITE streams");
+        OverlappedWrite(file, 0, size, 1 << 20, 8, "WRITE contig");
+        Thread.Sleep(2000);
+        Console.WriteLine("Read (unbuffered, overlapped):");
+        OverlappedRead(file, 0, size, 1 << 20, 1, "READ");
+        OverlappedRead(file, 0, size, 1 << 20, 8, "READ");
+
+        vh.Close();
+        if (keep) Console.WriteLine("Test file kept: " + file);
+        else { File.Delete(file); Console.WriteLine("Test file deleted."); }
+    }
+}
