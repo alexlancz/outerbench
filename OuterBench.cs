@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -13,12 +14,17 @@ using Microsoft.Win32.SafeHandles;
 //   outerbench <drive> <sizeGB> [options]
 //     <drive>       E: or E:\
 //     <sizeGB>      test file size, e.g. 5
-//     --max-lcn N   only accept free runs starting within the first N% of the volume (default 20)
+//     --max-lcn N   only accept free runs starting within the first N% of the volume (default 95)
 //     --lcn HEX     force target start LCN
+//     --member-count N  RAID0 member disk count used to normalize speed (default 3)
 //     --runs N      measured runs per test (default 5; one warm-up run is discarded,
 //                   min and max are dropped before averaging when N >= 3)
+//     --thresholds F threshold CSV (default: outerbench_thresholds.csv beside the exe,
+//                   falls back to embedded defaults)
 //     --scan        only print free-space layout, no writes (still needs admin for the bitmap)
 //     --keep        keep the test file
+//
+// Exit codes: 0 = PASS (or --scan / usage), 1 = FAIL, 2 = INCONCLUSIVE / error.
 //
 // Requires administrator privileges.
 
@@ -151,6 +157,108 @@ class OuterBench
         }
     }
 
+    class ThresholdRow
+    {
+        public double SegMaxPct;
+        public double WriteQd1;
+        public double WriteContigQd8;
+        public double ReadQd1;
+        public double ReadQd8;
+    }
+
+    static ThresholdRow[] DefaultThresholds()
+    {
+        double[][] t = new double[][]
+        {
+            new double[] { 10, 195, 205, 210, 215 },
+            new double[] { 20, 190, 195, 205, 205 },
+            new double[] { 30, 180, 190, 195, 200 },
+            new double[] { 40, 175, 180, 185, 190 },
+            new double[] { 50, 165, 170, 180, 180 },
+            new double[] { 60, 160, 160, 170, 175 },
+            new double[] { 70, 150, 150, 160, 165 },
+            new double[] { 80, 145, 145, 155, 155 },
+            new double[] { 90, 135, 135, 145, 145 },
+            new double[] { 100, 130, 125, 135, 140 }
+        };
+        ThresholdRow[] rows = new ThresholdRow[t.Length];
+        for (int i = 0; i < t.Length; i++)
+        {
+            ThresholdRow r = new ThresholdRow();
+            r.SegMaxPct = t[i][0];
+            r.WriteQd1 = t[i][1];
+            r.WriteContigQd8 = t[i][2];
+            r.ReadQd1 = t[i][3];
+            r.ReadQd8 = t[i][4];
+            rows[i] = r;
+        }
+        return rows;
+    }
+
+    static ThresholdRow[] LoadThresholds(string path, out string error)
+    {
+        error = null;
+        try
+        {
+            List<ThresholdRow> rows = new List<ThresholdRow>();
+            foreach (string raw in File.ReadAllLines(path))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith("#")) continue;
+                string[] p = line.Split(',');
+                double[] v = new double[5];
+                bool numeric = p.Length >= 5;
+                if (numeric)
+                {
+                    for (int i = 0; i < 5; i++)
+                    {
+                        if (!double.TryParse(p[i].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out v[i]))
+                        {
+                            numeric = false;
+                            break;
+                        }
+                    }
+                }
+                if (!numeric)
+                {
+                    if (rows.Count == 0) continue;
+                    error = "invalid line: " + line;
+                    return null;
+                }
+                ThresholdRow r = new ThresholdRow();
+                r.SegMaxPct = v[0];
+                r.WriteQd1 = v[1];
+                r.WriteContigQd8 = v[2];
+                r.ReadQd1 = v[3];
+                r.ReadQd8 = v[4];
+                rows.Add(r);
+            }
+            if (rows.Count != 10) { error = "expected 10 rows, got " + rows.Count; return null; }
+            double prev = 0;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                ThresholdRow r = rows[i];
+                if (r.SegMaxPct <= prev || r.WriteQd1 < 0 || r.WriteContigQd8 < 0 || r.ReadQd1 < 0 || r.ReadQd8 < 0)
+                {
+                    error = "invalid thresholds on row " + (i + 1);
+                    return null;
+                }
+                prev = r.SegMaxPct;
+            }
+            if (Math.Abs(rows[rows.Count - 1].SegMaxPct - 100.0) > 0.0001)
+            {
+                error = "last segment must end at 100";
+                return null;
+            }
+            return rows.ToArray();
+        }
+        catch (Exception e)
+        {
+            error = e.Message;
+            return null;
+        }
+    }
+
     static void Usage()
     {
         Console.WriteLine("outerbench - create a contiguous test file in the outermost free area and measure read/write speed");
@@ -158,9 +266,11 @@ class OuterBench
         Console.WriteLine("Usage: outerbench <drive> <sizeGB> [options]");
         Console.WriteLine("  <drive>       E:  or  E:\\");
         Console.WriteLine("  <sizeGB>      test file size in GB, e.g. 5");
-        Console.WriteLine("  --max-lcn N   only accept free runs starting within the first N% of the volume (default 20)");
+        Console.WriteLine("  --max-lcn N   only accept free runs starting within the first N% of the volume (default 95)");
         Console.WriteLine("  --lcn HEX     force target start LCN");
+        Console.WriteLine("  --member-count N  RAID0 member disk count used to normalize speed (default 3)");
         Console.WriteLine("  --runs N      measured runs per test (default 5; warm-up discarded, min/max dropped)");
+        Console.WriteLine("  --thresholds F threshold CSV (default: outerbench_thresholds.csv beside the exe)");
         Console.WriteLine("  --scan        only report free-space layout, do not write");
         Console.WriteLine("  --keep        keep the test file");
         Console.WriteLine();
@@ -385,7 +495,7 @@ class OuterBench
         return total / 1048576.0 / sw.Elapsed.TotalSeconds;
     }
 
-    static void Measure(string label, int qd, int runs, Func<double> run)
+    static double Measure(string label, int qd, int runs, Func<double> run)
     {
         run();
         double[] vals = new double[runs];
@@ -401,6 +511,52 @@ class OuterBench
             result = sum / (runs - 2);
         }
         Console.WriteLine("  {0,-14} 1MB block, qd={1,-3} {2,8:F1} MB/s", label, qd, result);
+        return result;
+    }
+
+    static int Qualify(ThresholdRow[] rows, double placementPct, bool contiguous, int memberCount,
+        double writeQd1, double writeContigQd8, double readQd1, double readQd8)
+    {
+        if (placementPct < 0 || !contiguous)
+        {
+            Console.WriteLine();
+            Console.WriteLine("Qualification: INCONCLUSIVE ({0})",
+                !contiguous ? "test file is not physically contiguous" : "placement unavailable");
+            Console.WriteLine("Result: INCONCLUSIVE");
+            return 2;
+        }
+        if (!(writeQd1 > 0) || !(writeContigQd8 > 0) || !(readQd1 > 0) || !(readQd8 > 0))
+        {
+            Console.WriteLine();
+            Console.WriteLine("Qualification: INCONCLUSIVE (measurement failed)");
+            Console.WriteLine("Result: INCONCLUSIVE");
+            return 2;
+        }
+        int idx = rows.Length - 1;
+        for (int i = 0; i < rows.Length; i++)
+        {
+            if (placementPct < rows[i].SegMaxPct) { idx = i; break; }
+        }
+        ThresholdRow row = rows[idx];
+        double lo = idx == 0 ? 0 : rows[idx - 1].SegMaxPct;
+        double wQd1 = writeQd1 / memberCount;
+        double wContig = writeContigQd8 / memberCount;
+        double rQd1 = readQd1 / memberCount;
+        double rQd8 = readQd8 / memberCount;
+        bool p1 = wQd1 >= row.WriteQd1;
+        bool p2 = wContig >= row.WriteContigQd8;
+        bool p3 = rQd1 >= row.ReadQd1;
+        bool p4 = rQd8 >= row.ReadQd8;
+        bool pass = p1 && p2 && p3 && p4;
+        Console.WriteLine();
+        Console.WriteLine("Qualification: segment {0:F0}-{1:F0}%  member-count={2}{3}", lo, row.SegMaxPct,
+            memberCount, idx >= 8 ? "  (extrapolated threshold)" : "");
+        Console.WriteLine("  {0,-20} {1,8:F1} MB/s/disk (raw {2,8:F1})  >= {3,6:F1}  {4}", "WRITE streams qd=1", wQd1, writeQd1, row.WriteQd1, p1 ? "PASS" : "FAIL");
+        Console.WriteLine("  {0,-20} {1,8:F1} MB/s/disk (raw {2,8:F1})  >= {3,6:F1}  {4}", "WRITE contig qd=8", wContig, writeContigQd8, row.WriteContigQd8, p2 ? "PASS" : "FAIL");
+        Console.WriteLine("  {0,-20} {1,8:F1} MB/s/disk (raw {2,8:F1})  >= {3,6:F1}  {4}", "READ qd=1", rQd1, readQd1, row.ReadQd1, p3 ? "PASS" : "FAIL");
+        Console.WriteLine("  {0,-20} {1,8:F1} MB/s/disk (raw {2,8:F1})  >= {3,6:F1}  {4}", "READ qd=8", rQd8, readQd8, row.ReadQd8, p4 ? "PASS" : "FAIL");
+        Console.WriteLine("Result: {0}", pass ? "PASS" : "FAIL");
+        return pass ? 0 : 1;
     }
 
     static double OverlappedReadRun(string path, long start, long bytes, int block, int qd)
@@ -508,18 +664,20 @@ class OuterBench
         return total / 1048576.0 / sw.Elapsed.TotalSeconds;
     }
 
-    static void Main(string[] args)
+    static int Main(string[] args)
     {
-        if (args.Length < 2) { Usage(); return; }
+        if (args.Length < 2) { Usage(); return 0; }
 
         string drive = args[0].TrimEnd('\\');
         if (!drive.EndsWith(":")) drive += ":";
         double gb = double.Parse(args[1]);
-        double maxPct = 20;
+        double maxPct = 95;
         int runCount = 5;
+        int memberCount = 3;
         bool keep = false;
         bool scanOnly = false;
         long forceLcn = -1;
+        string thresholdPath = null;
 
         for (int i = 2; i < args.Length; i++)
         {
@@ -527,11 +685,40 @@ class OuterBench
             else if (args[i] == "--keep") keep = true;
             else if (args[i] == "--scan") scanOnly = true;
             else if (args[i] == "--runs") runCount = int.Parse(args[++i]);
+            else if (args[i] == "--member-count") memberCount = int.Parse(args[++i]);
+            else if (args[i] == "--thresholds") thresholdPath = args[++i];
             else if (args[i] == "--lcn") forceLcn = Convert.ToInt64(args[++i], 16);
-            else { Console.WriteLine("unknown option: " + args[i]); return; }
+            else { Console.WriteLine("unknown option: " + args[i]); return 2; }
         }
-        if (runCount < 1) { Console.WriteLine("--runs must be >= 1"); return; }
+        if (runCount < 1) { Console.WriteLine("--runs must be >= 1"); return 2; }
+        if (memberCount < 1) { Console.WriteLine("--member-count must be >= 1"); return 2; }
 
+        ThresholdRow[] thresholds;
+        string defaultThresholds = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "outerbench_thresholds.csv");
+        if (thresholdPath != null)
+        {
+            string err;
+            thresholds = LoadThresholds(thresholdPath, out err);
+            if (thresholds == null)
+            {
+                Console.WriteLine("cannot load thresholds {0}: {1}", thresholdPath, err);
+                return 2;
+            }
+        }
+        else if (File.Exists(defaultThresholds))
+        {
+            string err;
+            thresholds = LoadThresholds(defaultThresholds, out err);
+            if (thresholds == null)
+            {
+                Console.WriteLine("warning: ignoring {0}: {1}; using embedded thresholds", defaultThresholds, err);
+                thresholds = DefaultThresholds();
+            }
+        }
+        else
+        {
+            thresholds = DefaultThresholds();
+        }
         string vol = @"\\.\" + drive;
         string root = drive + @"\";
 
@@ -541,7 +728,7 @@ class OuterBench
             !GetDiskFreeSpaceExW(root, out freeAvail, out totalBytesVol, out totalFree))
         {
             Console.WriteLine("cannot query volume: " + Marshal.GetLastWin32Error());
-            return;
+            return 2;
         }
         long clusterSize = (long)spc * bps;
         long totalClusters = (long)(totalBytesVol / (ulong)clusterSize);
@@ -559,7 +746,7 @@ class OuterBench
         {
             Console.WriteLine(e.Message);
             Console.WriteLine("Run this tool as administrator.");
-            return;
+            return 2;
         }
 
         long maxLcn = (long)(totalClusters * (maxPct / 100.0));
@@ -586,7 +773,7 @@ class OuterBench
             else
                 Console.WriteLine("No free run >= {0} GB within the first {1:F0}% of the volume.", gb, maxPct);
             vh.Close();
-            return;
+            return 0;
         }
 
         long targetLcn;
@@ -597,7 +784,7 @@ class OuterBench
             Console.WriteLine("No free run of {0} GB found within the first {1:F0}% of the volume.", gb, maxPct);
             Console.WriteLine("Free space around the outer area, or raise --max-lcn (e.g. --max-lcn 100).");
             vh.Close();
-            return;
+            return 2;
         }
 
         string file = root + "__outerbench_tmp.bin";
@@ -612,33 +799,39 @@ class OuterBench
         exts = GetExtents(fh, clusterSize);
         fh.Close();
 
-        bool contiguous = true;
-        long expect = targetLcn;
+        bool contiguous = exts.Count > 0;
+        long expect = exts.Count > 0 ? exts[0].Lcn : 0;
         for (int i = 0; i < exts.Count; i++)
         {
             if (exts[i].Lcn != expect) { contiguous = false; break; }
-            expect += exts[i].Len;
+            expect = exts[i].Lcn + exts[i].Len;
         }
         long startLcn = exts.Count > 0 ? exts[0].Lcn : -1;
+        double placementPct = startLcn >= 0 ? startLcn * 100.0 / totalClusters : -1;
+        bool atTarget = exts.Count > 0 && exts[0].Lcn == targetLcn;
 
         Console.WriteLine("Test file: {0}  {1:N0} MB", file, size / 1048576);
         Console.WriteLine("Placement: LCN 0x{0:X}  ({1:F2}% of volume)  extents {2} -> {3}  physically contiguous: {4}",
-            startLcn, startLcn * 100.0 / totalClusters, before, exts.Count, contiguous);
+            startLcn, placementPct, before, exts.Count, contiguous);
+        if (!atTarget)
+            Console.WriteLine("  note: file was not moved to target LCN 0x{0:X}; using actual placement.", targetLcn);
         if (!contiguous)
-            Console.WriteLine("WARNING: file is not contiguous; the numbers below are a lower bound.");
+            Console.WriteLine("WARNING: file is not contiguous; qualification will be INCONCLUSIVE.");
         Console.WriteLine();
 
         Console.WriteLine("Write (unbuffered, write-through):");
-        Measure("WRITE streams", 1, runCount, delegate { return WriteStreamsRun(file, size, 1 << 20, 1); });
-        //Measure("WRITE streams", 8, runCount, delegate { return WriteStreamsRun(file, size, 1 << 20, 8); });
-        Measure("WRITE contig", 8, runCount, delegate { return OverlappedWriteRun(file, 0, size, 1 << 20, 8); });
+        double writeQd1 = Measure("WRITE streams", 1, runCount, delegate { return WriteStreamsRun(file, size, 1 << 20, 1); });
+        //double writeStreamsQd8 = Measure("WRITE streams", 8, runCount, delegate { return WriteStreamsRun(file, size, 1 << 20, 8); });
+        double writeContigQd8 = Measure("WRITE contig", 8, runCount, delegate { return OverlappedWriteRun(file, 0, size, 1 << 20, 8); });
         Thread.Sleep(2000);
         Console.WriteLine("Read (unbuffered, overlapped):");
-        Measure("READ", 1, runCount, delegate { return OverlappedReadRun(file, 0, size, 1 << 20, 1); });
-        Measure("READ", 8, runCount, delegate { return OverlappedReadRun(file, 0, size, 1 << 20, 8); });
+        double readQd1 = Measure("READ", 1, runCount, delegate { return OverlappedReadRun(file, 0, size, 1 << 20, 1); });
+        double readQd8 = Measure("READ", 8, runCount, delegate { return OverlappedReadRun(file, 0, size, 1 << 20, 8); });
 
+        int verdict = Qualify(thresholds, placementPct, contiguous, memberCount, writeQd1, writeContigQd8, readQd1, readQd8);
         vh.Close();
         if (keep) Console.WriteLine("Test file kept: " + file);
         else { File.Delete(file); Console.WriteLine("Test file deleted."); }
+        return verdict;
     }
 }
