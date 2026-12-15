@@ -54,6 +54,8 @@ outerbench <drive> <sizeGB> [options]
 | `--member-count N` | RAID0 member disk count used to convert whole-volume speed to speed per disk; default **3** |
 | `--runs N` | Measurement runs per test; default **5** (one warm-up run is discarded; when N≥3 the highest and lowest values are dropped before averaging) |
 | `--thresholds F` | Threshold CSV file; defaults to `outerbench_thresholds.csv` beside the executable, falling back to the embedded table if absent |
+| `--sweep` | Measure at every `--step`% position of the volume, relocating the test file to the nearest free run each time and printing a summary table |
+| `--step N` | Sweep interval in percent; default **10** (positions 10, 20, …, 90) |
 | `--scan` | Report free-space layout only, **write nothing** |
 | `--keep` | Keep the test file after testing |
 
@@ -68,23 +70,29 @@ Exit codes:
 ### Examples
 
 ```cmd
-:: Create a 5 GB file in the outermost contiguous free area and delete it after testing
-outerbench E: 5
+:: Create a 1 GB file in the outermost contiguous free area and delete it after testing
+outerbench E: 1
 
 :: Widen the search to the whole volume
-outerbench E: 5 --max-lcn 100
+outerbench E: 1 --max-lcn 100
 
 :: 4-disk RAID0: specify member count
-outerbench E: 5 --member-count 4
+outerbench E: 1 --member-count 4
 
 :: Inspect free-space layout only; no writes (does not modify any data)
-outerbench E: 5 --scan
+outerbench E: 1 --scan
 
 :: Force a specific start LCN (e.g., a known outer-track location)
-outerbench E: 5 --lcn 1479662b
+outerbench E: 1 --lcn 1479662b
 
 :: Use a custom threshold file and run each test 3 times
-outerbench E: 5 --runs 3 --thresholds my_thresholds.csv
+outerbench E: 1 --runs 3 --thresholds my_thresholds.csv
+
+:: Sweep the whole volume at 10% intervals (10%, 20%, ..., 90%)
+outerbench E: 1 --sweep
+
+:: Sweep at a custom interval (e.g. 5%: 5%, 10%, ..., 95%)
+outerbench E: 1 --sweep --step 5
 
 :: Keep the test file for independent verification
 outerbench E: 5 --max-lcn 100 --keep
@@ -181,8 +189,8 @@ PASS requires: all four modes satisfy speed_per_disk >= threshold
 ```
 
 - If any mode fails → `FAIL` (exit code 1); if the file is non-contiguous, has no placement, or measurement fails → `INCONCLUSIVE` (exit code 2).
-- The 80–90% and 90–100% rows are linearly extrapolated; results in those segments carry an `extrapolated threshold` note, and inner-track data should be collected before relying on them.
-- Thresholds retain about 10% margin over the measured baseline and are evaluated at each segment's innermost boundary, so every position in a segment has at least 10% margin.
+- The 80–90% and 90–100% rows are based on measurements at the 80%, 90% and 95% positions (with the usual note in the output), and inner-track data should be collected before relying on them.
+- Thresholds retain about 10% margin over the measured baseline (threshold = measured per-disk speed × 0.9, rounded down to a multiple of 5) and are evaluated at each segment's innermost boundary, so every position in a segment has at least 10% margin.
 
 ### Default Threshold Table (per disk, MB/s)
 
@@ -193,11 +201,11 @@ PASS requires: all four modes satisfy speed_per_disk >= threshold
 | 20–30% | 180 | 190 | 195 | 200 |
 | 30–40% | 175 | 180 | 185 | 190 |
 | 40–50% | 165 | 170 | 180 | 180 |
-| 50–60% | 160 | 160 | 170 | 175 |
-| 60–70% | 150 | 150 | 160 | 165 |
-| 70–80% | 145 | 145 | 155 | 155 |
-| 80–90% | 135 | 135 | 145 | 145 |
-| 90–100% | 130 | 125 | 135 | 140 |
+| 50–60% | 160 | 165 | 170 | 170 |
+| 60–70% | 145 | 155 | 160 | 160 |
+| 70–80% | 140 | 140 | 150 | 145 |
+| 80–90% | 115 | 115 | 125 | 125 |
+| 90–100% | 105 | 105 | 115 | 115 |
 
 Whole-volume threshold = table value × `--member-count`.
 
@@ -209,8 +217,14 @@ Whole-volume threshold = table value × `--member-count`.
 seg_max_pct,write_qd1,write_contig_qd8,read_qd1,read_qd8
 10,195,205,210,215
 20,190,195,205,205
-...
-100,130,125,135,140
+30,180,190,195,200
+40,175,180,185,190
+50,165,170,180,180
+60,160,165,170,170
+70,145,155,160,160
+80,140,140,150,145
+90,115,115,125,125
+100,105,105,115,115
 ```
 
 - Must contain exactly 10 rows; `seg_max_pct` must be increasing and the last row must be 100.

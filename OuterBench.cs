@@ -21,6 +21,9 @@ using Microsoft.Win32.SafeHandles;
 //                   min and max are dropped before averaging when N >= 3)
 //     --thresholds F threshold CSV (default: outerbench_thresholds.csv beside the exe,
 //                   falls back to embedded defaults)
+//     --sweep       measure at each --step% position of the volume (default step 10:
+//                   10,20,...,90); each position picks the nearest free run
+//     --step N      sweep interval in percent (default 10)
 //     --scan        only print free-space layout, no writes (still needs admin for the bitmap)
 //     --keep        keep the test file
 //
@@ -175,11 +178,11 @@ class OuterBench
             new double[] { 30, 180, 190, 195, 200 },
             new double[] { 40, 175, 180, 185, 190 },
             new double[] { 50, 165, 170, 180, 180 },
-            new double[] { 60, 160, 160, 170, 175 },
-            new double[] { 70, 150, 150, 160, 165 },
-            new double[] { 80, 145, 145, 155, 155 },
-            new double[] { 90, 135, 135, 145, 145 },
-            new double[] { 100, 130, 125, 135, 140 }
+            new double[] { 60, 160, 165, 170, 170 },
+            new double[] { 70, 145, 155, 160, 160 },
+            new double[] { 80, 140, 140, 150, 145 },
+            new double[] { 90, 115, 115, 125, 125 },
+            new double[] { 100, 105, 105, 115, 115 }
         };
         ThresholdRow[] rows = new ThresholdRow[t.Length];
         for (int i = 0; i < t.Length; i++)
@@ -271,6 +274,8 @@ class OuterBench
         Console.WriteLine("  --member-count N  RAID0 member disk count used to normalize speed (default 3)");
         Console.WriteLine("  --runs N      measured runs per test (default 5; warm-up discarded, min/max dropped)");
         Console.WriteLine("  --thresholds F threshold CSV (default: outerbench_thresholds.csv beside the exe)");
+        Console.WriteLine("  --sweep       measure at every --step% position (default 10,20,...,90)");
+        Console.WriteLine("  --step N      sweep interval in percent (default 10)");
         Console.WriteLine("  --scan        only report free-space layout, do not write");
         Console.WriteLine("  --keep        keep the test file");
         Console.WriteLine();
@@ -375,12 +380,12 @@ class OuterBench
 
     static void ScanBitmap(SafeFileHandle vh, long totalClusters, long clusterSize,
         long minClusters, long maxLcn, int maxRuns, bool stopWhenFound, bool collectRuns,
+        long reportMin, bool quiet,
         out long bestLcn, out long bestLen, out List<long[]> runs)
     {
         const int outSize = 16 + (4 << 20);
         IntPtr inb = Marshal.AllocHGlobal(8);
         IntPtr outb = Marshal.AllocHGlobal(outSize);
-        long reportMin = Math.Max(1, (1L << 30) / clusterSize);
         RunTracker t = new RunTracker(minClusters, maxLcn, collectRuns ? reportMin : long.MaxValue,
             maxRuns, stopWhenFound);
 
@@ -414,8 +419,9 @@ class OuterBench
             long bitmapBytes = (reportedBits + 7) / 8;
             if (first)
             {
-                Console.WriteLine("  [bitmap] {0:N1} MB total, reading {1:N1} MB per chunk",
-                    bitmapBytes / 1048576.0, avail / 1048576.0);
+                if (!quiet)
+                    Console.WriteLine("  [bitmap] {0:N1} MB total, reading {1:N1} MB per chunk",
+                        bitmapBytes / 1048576.0, avail / 1048576.0);
                 first = false;
             }
             if (bitmapBytes <= 0) break;
@@ -448,6 +454,42 @@ class OuterBench
         runs = t.Runs;
         Marshal.FreeHGlobal(inb);
         Marshal.FreeHGlobal(outb);
+    }
+
+    static long FindSweepStart(SafeFileHandle vh, long totalClusters, long clusterSize,
+        long minClusters, long targetLcn)
+    {
+        long bestLcn = -1;
+        long bestDist = long.MaxValue;
+        List<long[]> runs;
+        long dummyLcn, dummyLen;
+        ScanBitmap(vh, totalClusters, clusterSize, minClusters, totalClusters, int.MaxValue,
+            false, true, minClusters, true, out dummyLcn, out dummyLen, out runs);
+        foreach (long[] r in runs)
+        {
+            long maxStart = r[0] + r[1] - minClusters;
+            long cand = targetLcn < r[0] ? r[0] : (targetLcn > maxStart ? maxStart : targetLcn);
+            long dist = Math.Abs(cand - targetLcn);
+            if (dist < bestDist)
+            {
+                bestDist = dist;
+                bestLcn = cand;
+            }
+        }
+        return bestLcn;
+    }
+
+    static void RunAllMeasurements(string file, long size, int runCount,
+        out double writeQd1, out double writeContigQd8, out double readQd1, out double readQd8)
+    {
+        Console.WriteLine("Write (unbuffered, write-through):");
+        writeQd1 = Measure("WRITE streams", 1, runCount, delegate { return WriteStreamsRun(file, size, 1 << 20, 1); });
+        //double writeStreamsQd8 = Measure("WRITE streams", 8, runCount, delegate { return WriteStreamsRun(file, size, 1 << 20, 8); });
+        writeContigQd8 = Measure("WRITE contig", 8, runCount, delegate { return OverlappedWriteRun(file, 0, size, 1 << 20, 8); });
+        Thread.Sleep(2000);
+        Console.WriteLine("Read (unbuffered, overlapped):");
+        readQd1 = Measure("READ", 1, runCount, delegate { return OverlappedReadRun(file, 0, size, 1 << 20, 1); });
+        readQd8 = Measure("READ", 8, runCount, delegate { return OverlappedReadRun(file, 0, size, 1 << 20, 8); });
     }
 
     static double WriteStreamsRun(string path, long size, int block, int qd)
@@ -664,6 +706,76 @@ class OuterBench
         return total / 1048576.0 / sw.Elapsed.TotalSeconds;
     }
 
+    static int RunSweep(SafeFileHandle vh, string root, long totalClusters, long clusterSize,
+        long minClusters, double gb, int runCount, int memberCount, double stepPct,
+        ThresholdRow[] thresholds, bool keep)
+    {
+        string sweepFile = root + "__outerbench_tmp.bin";
+        if (File.Exists(sweepFile)) File.Delete(sweepFile);
+        long sweepSize = minClusters * clusterSize;
+        CreateSized(sweepFile, sweepSize);
+        Console.WriteLine("Sweep: {0} GB file at every {1:F1}% of volume (nearest free run per target)", gb, stepPct);
+        Console.WriteLine();
+
+        List<string> summary = new List<string>();
+        int worst = 0;
+        for (double pct = stepPct; pct < 100.0 - 1e-9; pct += stepPct)
+        {
+            long targetLcn = (long)Math.Round(totalClusters * pct / 100.0);
+            if (targetLcn > totalClusters - minClusters) targetLcn = totalClusters - minClusters;
+            long startLcn = FindSweepStart(vh, totalClusters, clusterSize, minClusters, targetLcn);
+            Console.WriteLine("---- Target {0:F1}%  target LCN 0x{1:X} ----", pct, targetLcn);
+            if (startLcn < 0)
+            {
+                Console.WriteLine("  no free run of {0} GB found; skipped.", gb);
+                Console.WriteLine("Result: INCONCLUSIVE");
+                summary.Add(string.Format("  {0,5:F0}%       n/a              n/a       n/a       n/a       n/a  INCONCLUSIVE", pct));
+                if (worst < 2) worst = 2;
+                continue;
+            }
+
+            SafeFileHandle fh = Open(sweepFile, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, 0);
+            List<Extent> exts = GetExtents(fh, clusterSize);
+            int before = exts.Count;
+            MoveExtents(vh, fh, exts, startLcn);
+            exts = GetExtents(fh, clusterSize);
+            fh.Close();
+
+            bool contiguous = exts.Count > 0;
+            long expect = exts.Count > 0 ? exts[0].Lcn : 0;
+            for (int i = 0; i < exts.Count; i++)
+            {
+                if (exts[i].Lcn != expect) { contiguous = false; break; }
+                expect = exts[i].Lcn + exts[i].Len;
+            }
+            long actualLcn = exts.Count > 0 ? exts[0].Lcn : -1;
+            double placementPct = actualLcn >= 0 ? actualLcn * 100.0 / totalClusters : -1;
+            Console.WriteLine("Placement: LCN 0x{0:X}  ({1:F2}% of volume)  extents {2} -> {3}  physically contiguous: {4}",
+                actualLcn, placementPct, before, exts.Count, contiguous);
+            if (actualLcn != startLcn)
+                Console.WriteLine("  note: file was not moved to target LCN 0x{0:X}; using actual placement.", startLcn);
+            if (!contiguous)
+                Console.WriteLine("WARNING: file is not contiguous; qualification will be INCONCLUSIVE.");
+            Console.WriteLine();
+
+            double wQd1, wContigQd8, rQd1, rQd8;
+            RunAllMeasurements(sweepFile, sweepSize, runCount, out wQd1, out wContigQd8, out rQd1, out rQd8);
+            int verdict = Qualify(thresholds, placementPct, contiguous, memberCount, wQd1, wContigQd8, rQd1, rQd8);
+            string verdictLabel = verdict == 0 ? "PASS" : (verdict == 1 ? "FAIL" : "INCONCLUSIVE");
+            summary.Add(string.Format("  {0,5:F0}%  {1,7:F2}%  0x{2:X10}  {3,8:F1}  {4,10:F1}  {5,8:F1}  {6,8:F1}  {7}",
+                pct, placementPct, actualLcn, wQd1, wContigQd8, rQd1, rQd8, verdictLabel));
+            if (verdict > worst) worst = verdict;
+            Console.WriteLine();
+        }
+
+        Console.WriteLine("Sweep summary ({0} GB, member-count={1}, whole-volume MB/s):", gb, memberCount);
+        Console.WriteLine("  Target   Actual             LCN   WRITE qd1  WRITE c-qd8   READ qd1  READ qd8  Result");
+        foreach (string line in summary) Console.WriteLine(line);
+        if (keep) Console.WriteLine("Test file kept: " + sweepFile);
+        else { File.Delete(sweepFile); Console.WriteLine("Test file deleted."); }
+        return worst;
+    }
+
     static int Main(string[] args)
     {
         if (args.Length < 2) { Usage(); return 0; }
@@ -676,6 +788,8 @@ class OuterBench
         int memberCount = 3;
         bool keep = false;
         bool scanOnly = false;
+        bool sweep = false;
+        double stepPct = 10;
         long forceLcn = -1;
         string thresholdPath = null;
 
@@ -684,6 +798,8 @@ class OuterBench
             if (args[i] == "--max-lcn") maxPct = double.Parse(args[++i]);
             else if (args[i] == "--keep") keep = true;
             else if (args[i] == "--scan") scanOnly = true;
+            else if (args[i] == "--sweep") sweep = true;
+            else if (args[i] == "--step") stepPct = double.Parse(args[++i]);
             else if (args[i] == "--runs") runCount = int.Parse(args[++i]);
             else if (args[i] == "--member-count") memberCount = int.Parse(args[++i]);
             else if (args[i] == "--thresholds") thresholdPath = args[++i];
@@ -692,6 +808,16 @@ class OuterBench
         }
         if (runCount < 1) { Console.WriteLine("--runs must be >= 1"); return 2; }
         if (memberCount < 1) { Console.WriteLine("--member-count must be >= 1"); return 2; }
+        if (sweep && (stepPct <= 0 || stepPct >= 100))
+        {
+            Console.WriteLine("--step must be between 0 and 100");
+            return 2;
+        }
+        if (sweep && (forceLcn >= 0 || scanOnly))
+        {
+            Console.WriteLine("--sweep cannot be combined with --lcn or --scan");
+            return 2;
+        }
 
         ThresholdRow[] thresholds;
         string defaultThresholds = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "outerbench_thresholds.csv");
@@ -752,8 +878,18 @@ class OuterBench
         long maxLcn = (long)(totalClusters * (maxPct / 100.0));
         long runLcn, runLen;
         List<long[]> runs;
+
+        if (sweep)
+        {
+            int rc = RunSweep(vh, root, totalClusters, clusterSize, minClusters, gb, runCount,
+                memberCount, stepPct, thresholds, keep);
+            vh.Close();
+            return rc;
+        }
+
         ScanBitmap(vh, totalClusters, clusterSize, minClusters, maxLcn, 12,
-            !scanOnly, true, out runLcn, out runLen, out runs);
+            !scanOnly, true, Math.Max(1, (1L << 30) / clusterSize), false,
+            out runLcn, out runLen, out runs);
 
         if (runs.Count > 0)
         {
@@ -819,14 +955,8 @@ class OuterBench
             Console.WriteLine("WARNING: file is not contiguous; qualification will be INCONCLUSIVE.");
         Console.WriteLine();
 
-        Console.WriteLine("Write (unbuffered, write-through):");
-        double writeQd1 = Measure("WRITE streams", 1, runCount, delegate { return WriteStreamsRun(file, size, 1 << 20, 1); });
-        //double writeStreamsQd8 = Measure("WRITE streams", 8, runCount, delegate { return WriteStreamsRun(file, size, 1 << 20, 8); });
-        double writeContigQd8 = Measure("WRITE contig", 8, runCount, delegate { return OverlappedWriteRun(file, 0, size, 1 << 20, 8); });
-        Thread.Sleep(2000);
-        Console.WriteLine("Read (unbuffered, overlapped):");
-        double readQd1 = Measure("READ", 1, runCount, delegate { return OverlappedReadRun(file, 0, size, 1 << 20, 1); });
-        double readQd8 = Measure("READ", 8, runCount, delegate { return OverlappedReadRun(file, 0, size, 1 << 20, 8); });
+        double writeQd1, writeContigQd8, readQd1, readQd8;
+        RunAllMeasurements(file, size, runCount, out writeQd1, out writeContigQd8, out readQd1, out readQd8);
 
         int verdict = Qualify(thresholds, placementPct, contiguous, memberCount, writeQd1, writeContigQd8, readQd1, readQd8);
         vh.Close();
