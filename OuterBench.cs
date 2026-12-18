@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
@@ -11,7 +12,8 @@ using Microsoft.Win32.SafeHandles;
 // and measure sequential read/write speed with unbuffered I/O.
 //
 // Usage:
-//   outerbench <drive> <sizeGB> [options]
+//   outerbench [<drive> [<sizeGB>]] [options]
+//     defaults: drive = E:, sizeGB = 1  (running with no arguments tests E: 1)
 //     <drive>       E: or E:\
 //     <sizeGB>      test file size, e.g. 5
 //     --max-lcn N   only accept free runs starting within the first N% of the volume (default 95)
@@ -27,7 +29,10 @@ using Microsoft.Win32.SafeHandles;
 //     --scan        only print free-space layout, no writes (still needs admin for the bitmap)
 //     --keep        keep the test file
 //
-// Exit codes: 0 = PASS (or --scan / usage), 1 = FAIL, 2 = INCONCLUSIVE / error.
+// Output is mirrored to result\<yyyyMMdd-HHmmss>_outerbench_<drive>_<sizeGB>[ _sweep|_scan ].txt
+// beside the executable.
+//
+// Exit codes: 0 = PASS (or --scan / --help), 1 = FAIL, 2 = INCONCLUSIVE / error.
 //
 // Requires administrator privileges.
 
@@ -266,7 +271,8 @@ class OuterBench
     {
         Console.WriteLine("outerbench - create a contiguous test file in the outermost free area and measure read/write speed");
         Console.WriteLine();
-        Console.WriteLine("Usage: outerbench <drive> <sizeGB> [options]");
+        Console.WriteLine("Usage: outerbench [<drive> [<sizeGB>]] [options]");
+        Console.WriteLine("  defaults: drive = E:, sizeGB = 1 (outerbench.exe alone runs E: 1)");
         Console.WriteLine("  <drive>       E:  or  E:\\");
         Console.WriteLine("  <sizeGB>      test file size in GB, e.g. 5");
         Console.WriteLine("  --max-lcn N   only accept free runs starting within the first N% of the volume (default 95)");
@@ -278,8 +284,215 @@ class OuterBench
         Console.WriteLine("  --step N      sweep interval in percent (default 10)");
         Console.WriteLine("  --scan        only report free-space layout, do not write");
         Console.WriteLine("  --keep        keep the test file");
+        Console.WriteLine("  --help, -h    show this help");
+        Console.WriteLine();
+        Console.WriteLine("Output is also saved to result\\<date>-<time>_outerbench_<drive>_<size>_...txt beside the exe.");
         Console.WriteLine();
         Console.WriteLine("Requires administrator privileges.");
+    }
+
+    class TeeWriter : TextWriter
+    {
+        readonly TextWriter console;
+        readonly TextWriter file;
+        readonly object gate = new object();
+
+        public TeeWriter(TextWriter c, TextWriter f)
+        {
+            console = c;
+            file = f;
+        }
+
+        public override Encoding Encoding { get { return console.Encoding; } }
+
+        public override void Write(char value)
+        {
+            lock (gate) { console.Write(value); file.Write(value); }
+        }
+
+        public override void Write(string value)
+        {
+            lock (gate) { console.Write(value); file.Write(value); }
+        }
+
+        public override void WriteLine()
+        {
+            lock (gate) { console.WriteLine(); file.WriteLine(); }
+        }
+
+        public override void WriteLine(string value)
+        {
+            lock (gate) { console.WriteLine(value); file.WriteLine(value); }
+        }
+
+        public override void Flush()
+        {
+            lock (gate) { console.Flush(); file.Flush(); }
+        }
+    }
+
+    class Options
+    {
+        public string Drive = "E:";
+        public double Gb = 1;
+        public double MaxPct = 95;
+        public int RunCount = 5;
+        public int MemberCount = 3;
+        public bool Keep;
+        public bool ScanOnly;
+        public bool Sweep;
+        public double StepPct = 10;
+        public long ForceLcn = -1;
+        public string ThresholdPath;
+    }
+
+    static bool IsOptionValue(string[] args, int i, out string error)
+    {
+        error = null;
+        if (i + 1 >= args.Length)
+        {
+            error = "missing value for " + args[i];
+            return false;
+        }
+        return true;
+    }
+
+    static bool ParseDouble(string name, string text, out double value, out string error)
+    {
+        if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
+        {
+            error = "invalid value for " + name + ": " + text;
+            return false;
+        }
+        error = null;
+        return true;
+    }
+
+    static bool ParseInt(string name, string text, out int value, out string error)
+    {
+        if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+        {
+            error = "invalid value for " + name + ": " + text;
+            return false;
+        }
+        error = null;
+        return true;
+    }
+
+    static bool ParseOptions(string[] args, out Options opt, out string error)
+    {
+        opt = new Options();
+        error = null;
+        int positional = 0;
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (a.StartsWith("-"))
+            {
+                string v;
+                switch (a)
+                {
+                    case "--max-lcn":
+                        if (!IsOptionValue(args, i, out error)) return false;
+                        if (!ParseDouble(a, args[++i], out opt.MaxPct, out error)) return false;
+                        break;
+                    case "--keep": opt.Keep = true; break;
+                    case "--scan": opt.ScanOnly = true; break;
+                    case "--sweep": opt.Sweep = true; break;
+                    case "--step":
+                        if (!IsOptionValue(args, i, out error)) return false;
+                        if (!ParseDouble(a, args[++i], out opt.StepPct, out error)) return false;
+                        break;
+                    case "--runs":
+                        if (!IsOptionValue(args, i, out error)) return false;
+                        if (!ParseInt(a, args[++i], out opt.RunCount, out error)) return false;
+                        break;
+                    case "--member-count":
+                        if (!IsOptionValue(args, i, out error)) return false;
+                        if (!ParseInt(a, args[++i], out opt.MemberCount, out error)) return false;
+                        break;
+                    case "--thresholds":
+                        if (!IsOptionValue(args, i, out error)) return false;
+                        opt.ThresholdPath = args[++i];
+                        break;
+                    case "--lcn":
+                        if (!IsOptionValue(args, i, out error)) return false;
+                        v = args[++i];
+                        if (v.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) v = v.Substring(2);
+                        try { opt.ForceLcn = Convert.ToInt64(v, 16); }
+                        catch (Exception)
+                        {
+                            error = "invalid value for --lcn: " + args[i];
+                            return false;
+                        }
+                        break;
+                    default:
+                        error = "unknown option: " + a;
+                        return false;
+                }
+            }
+            else if (positional == 0)
+            {
+                string d = a.TrimEnd('\\');
+                if (!d.EndsWith(":")) d += ":";
+                opt.Drive = d;
+                positional++;
+            }
+            else if (positional == 1)
+            {
+                if (!ParseDouble("<sizeGB>", a, out opt.Gb, out error)) return false;
+                positional++;
+            }
+            else
+            {
+                error = "unexpected argument: " + a;
+                return false;
+            }
+        }
+        if (!(opt.Gb > 0)) { error = "<sizeGB> must be > 0"; return false; }
+        if (opt.RunCount < 1) { error = "--runs must be >= 1"; return false; }
+        if (opt.MemberCount < 1) { error = "--member-count must be >= 1"; return false; }
+        if (opt.Sweep && (opt.StepPct <= 0 || opt.StepPct >= 100))
+        {
+            error = "--step must be between 0 and 100";
+            return false;
+        }
+        if (opt.Sweep && (opt.ForceLcn >= 0 || opt.ScanOnly))
+        {
+            error = "--sweep cannot be combined with --lcn or --scan";
+            return false;
+        }
+        return true;
+    }
+
+    static StreamWriter OpenResultLog(Options opt, out string path)
+    {
+        path = null;
+        try
+        {
+            string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "result");
+            Directory.CreateDirectory(dir);
+            string drive = opt.Drive.TrimEnd(':');
+            string size = opt.Gb == Math.Floor(opt.Gb)
+                ? opt.Gb.ToString("0", CultureInfo.InvariantCulture) + "GB"
+                : opt.Gb.ToString("0.###", CultureInfo.InvariantCulture) + "GB";
+            string mode = opt.Sweep ? "_sweep" : (opt.ScanOnly ? "_scan" : "");
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+            string baseName = stamp + "_outerbench_" + drive + "_" + size + mode;
+            path = Path.Combine(dir, baseName + ".txt");
+            for (int n = 2; File.Exists(path); n++)
+                path = Path.Combine(dir, baseName + "_" + n + ".txt");
+            StreamWriter sw = new StreamWriter(path, false, new UTF8Encoding(false));
+            sw.NewLine = "\r\n";
+            sw.AutoFlush = true;
+            return sw;
+        }
+        catch (Exception e)
+        {
+            path = null;
+            Console.WriteLine("warning: cannot create result log: " + e.Message);
+            return null;
+        }
     }
 
     static SafeFileHandle Open(string path, uint access, uint disp, uint flags)
@@ -778,46 +991,64 @@ class OuterBench
 
     static int Main(string[] args)
     {
-        if (args.Length < 2) { Usage(); return 0; }
-
-        string drive = args[0].TrimEnd('\\');
-        if (!drive.EndsWith(":")) drive += ":";
-        double gb = double.Parse(args[1]);
-        double maxPct = 95;
-        int runCount = 5;
-        int memberCount = 3;
-        bool keep = false;
-        bool scanOnly = false;
-        bool sweep = false;
-        double stepPct = 10;
-        long forceLcn = -1;
-        string thresholdPath = null;
-
-        for (int i = 2; i < args.Length; i++)
+        foreach (string a in args)
         {
-            if (args[i] == "--max-lcn") maxPct = double.Parse(args[++i]);
-            else if (args[i] == "--keep") keep = true;
-            else if (args[i] == "--scan") scanOnly = true;
-            else if (args[i] == "--sweep") sweep = true;
-            else if (args[i] == "--step") stepPct = double.Parse(args[++i]);
-            else if (args[i] == "--runs") runCount = int.Parse(args[++i]);
-            else if (args[i] == "--member-count") memberCount = int.Parse(args[++i]);
-            else if (args[i] == "--thresholds") thresholdPath = args[++i];
-            else if (args[i] == "--lcn") forceLcn = Convert.ToInt64(args[++i], 16);
-            else { Console.WriteLine("unknown option: " + args[i]); return 2; }
+            if (a == "--help" || a == "-h") { Usage(); return 0; }
         }
-        if (runCount < 1) { Console.WriteLine("--runs must be >= 1"); return 2; }
-        if (memberCount < 1) { Console.WriteLine("--member-count must be >= 1"); return 2; }
-        if (sweep && (stepPct <= 0 || stepPct >= 100))
+
+        Options opt;
+        string error;
+        if (!ParseOptions(args, out opt, out error))
         {
-            Console.WriteLine("--step must be between 0 and 100");
+            Console.WriteLine("error: " + error);
+            Usage();
             return 2;
         }
-        if (sweep && (forceLcn >= 0 || scanOnly))
+
+        string logPath;
+        StreamWriter log = OpenResultLog(opt, out logPath);
+        TextWriter origOut = Console.Out;
+        TeeWriter tee = null;
+        if (log != null)
         {
-            Console.WriteLine("--sweep cannot be combined with --lcn or --scan");
-            return 2;
+            tee = new TeeWriter(origOut, log);
+            Console.SetOut(tee);
         }
+        int rc = 2;
+        try
+        {
+            Console.WriteLine("Started: {0:yyyy-MM-dd HH:mm:ss}", DateTime.Now);
+            Console.WriteLine("Command: {0}", Environment.CommandLine);
+            rc = Run(opt);
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine("unexpected error: " + e.Message);
+            rc = 2;
+        }
+        finally
+        {
+            Console.WriteLine("Finished: {0:yyyy-MM-dd HH:mm:ss}  exit={1}", DateTime.Now, rc);
+            Console.SetOut(origOut);
+            if (tee != null) tee.Flush();
+            if (log != null) log.Close();
+        }
+        return rc;
+    }
+
+    static int Run(Options opt)
+    {
+        string drive = opt.Drive;
+        double gb = opt.Gb;
+        double maxPct = opt.MaxPct;
+        int runCount = opt.RunCount;
+        int memberCount = opt.MemberCount;
+        bool keep = opt.Keep;
+        bool scanOnly = opt.ScanOnly;
+        bool sweep = opt.Sweep;
+        double stepPct = opt.StepPct;
+        long forceLcn = opt.ForceLcn;
+        string thresholdPath = opt.ThresholdPath;
 
         ThresholdRow[] thresholds;
         string defaultThresholds = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "outerbench_thresholds.csv");

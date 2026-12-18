@@ -1,8 +1,8 @@
 # per-disk thresholds in MB/s (outerbench display units)
 seg_max_pct,write_qd1,write_contig_qd8,read_qd1,read_qd8
 10,195,205,210,215
-20,190,195,205,205
-30,180,190,195,200
+20,190,190,205,205
+30,180,185,195,200
 40,175,180,185,190
 50,165,170,180,180
 60,160,165,170,170

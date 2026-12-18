@@ -42,13 +42,15 @@ cd /d E:\lancz\tools\outerbench
 ## 3. Usage
 
 ```
-outerbench <drive> <sizeGB> [options]
+outerbench [<drive> [<sizeGB>]] [options]
 ```
+
+Running `outerbench.exe` with no arguments uses the defaults `E: 1`.
 
 | Argument / Option | Description |
 |-------------------|-------------|
-| `<drive>` | `E:` or `E:\` — both forms accepted |
-| `<sizeGB>` | Test file size in GB; decimals allowed (e.g. `5`, `2.5`) |
+| `<drive>` | `E:` or `E:\` — both forms accepted; default `E:` |
+| `<sizeGB>` | Test file size in GB; decimals allowed (e.g. `5`, `2.5`); default `1` |
 | `--max-lcn N` | Only accept free runs whose start lies within the first **N%** of the volume; default **95** (note: this is a percentage, not an LCN) |
 | `--lcn HEX` | Force the target start LCN (hexadecimal), skipping automatic search |
 | `--member-count N` | RAID0 member disk count used to convert whole-volume speed to speed per disk; default **3** |
@@ -58,6 +60,9 @@ outerbench <drive> <sizeGB> [options]
 | `--step N` | Sweep interval in percent; default **10** (positions 10, 20, …, 90) |
 | `--scan` | Report free-space layout only, **write nothing** |
 | `--keep` | Keep the test file after testing |
+| `--help`, `-h` | Show usage and exit 0 |
+
+All console output is mirrored to `result\<yyyyMMdd-HHmmss>_outerbench_<drive>_<sizeGB>[_sweep|_scan].txt` beside the executable (the `result` directory is created automatically; a `_2`, `_3`… suffix is added if two runs start in the same second). Invalid arguments do not create a log file.
 
 Exit codes:
 

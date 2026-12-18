@@ -20,8 +20,10 @@
 ## 基本用法
 
 ```cmd
-outerbench <盘符> <大小GB> [选项]
+outerbench [盘符] [大小GB] [选项]
 ```
+
+不带参数运行 `outerbench.exe` 等价于 `outerbench.exe E: 1`（默认盘符 `E:`、默认大小 `1` GB）。
 
 | 选项 | 说明 |
 |---|---|
@@ -36,6 +38,9 @@ outerbench <盘符> <大小GB> [选项]
 常用命令：
 
 ```cmd
+:: 默认参数：等价于 E: 1（默认前 95%、3 盘 RAID0）
+outerbench
+
 :: 测 E 盘（默认前 95%、3 盘 RAID0）
 outerbench E: 1
 
@@ -88,6 +93,17 @@ outerbench E: 1 --lcn 1479662b
 - 文件不连续（`physically contiguous: False`）、无落点或测量失败 → `INCONCLUSIVE`。
 
 ## 输出与退出码
+
+每次运行的完整输出除打印到控制台外，同时写入 exe 同目录下的 `result\` 目录（自动创建），文件名格式：
+
+```
+result\<yyyyMMdd-HHmmss>_outerbench_<盘符>_<大小GB>[_sweep|_scan].txt
+例：result\20261218-153012_outerbench_E_1GB.txt
+```
+
+- 文件名含日期和时间戳，同日多次运行不会覆盖；同一秒内重复启动会追加 `_2`、`_3` 后缀。
+- 文件开头记录 `Started` 与完整 `Command`，结尾记录 `Finished` 与退出码。
+- `--sweep`、`--scan` 同样落盘（带 `_sweep` / `_scan` 后缀）；`--help` 和参数错误不生成文件。
 
 | 退出码 | 含义 |
 |---|---|
