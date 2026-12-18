@@ -61,6 +61,7 @@ Running `outerbench.exe` with no arguments uses the defaults `E: 1`.
 | `--scan` | Report free-space layout only, **write nothing** |
 | `--keep` | Keep the test file after testing |
 | `--help`, `-h` | Show usage and exit 0 |
+| `--version`, `-v` | Print version tag (e.g. `v1.0.0`) and exit 0; also embedded in the exe version resource and written to the result log header |
 
 All console output is mirrored to `result\<yyyyMMdd-HHmmss>_outerbench_<drive>_<sizeGB>[_sweep|_scan].txt` beside the executable (the `result` directory is created automatically; a `_2`, `_3`… suffix is added if two runs start in the same second). Invalid arguments do not create a log file.
 

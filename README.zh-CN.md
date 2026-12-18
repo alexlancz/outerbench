@@ -102,7 +102,8 @@ result\<yyyyMMdd-HHmmss>_outerbench_<盘符>_<大小GB>[_sweep|_scan].txt
 ```
 
 - 文件名含日期和时间戳，同日多次运行不会覆盖；同一秒内重复启动会追加 `_2`、`_3` 后缀。
-- 文件开头记录 `Started` 与完整 `Command`，结尾记录 `Finished` 与退出码。
+- 文件开头记录 `Started`、`Version` 与完整 `Command`，结尾记录 `Finished` 与退出码。
+- `--version` / `-v` 打印版本 tag（如 `v1.0.0`）；版本 tag 同时写入 exe 文件属性（文件版本/产品版本），可用 `outerbench.exe --version` 或右键属性查看。
 - `--sweep`、`--scan` 同样落盘（带 `_sweep` / `_scan` 后缀）；`--help` 和参数错误不生成文件。
 
 | 退出码 | 含义 |

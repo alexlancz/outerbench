@@ -8,6 +8,13 @@ using System.Text;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
+[assembly: System.Reflection.AssemblyTitle("outerbench")]
+[assembly: System.Reflection.AssemblyProduct("outerbench")]
+[assembly: System.Reflection.AssemblyDescription("Contiguous outer-area disk speed benchmark")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion(OuterBench.VersionTag)]
+
 // outerbench - create a contiguous test file in the outermost free area of a volume
 // and measure sequential read/write speed with unbuffered I/O.
 //
@@ -38,6 +45,8 @@ using Microsoft.Win32.SafeHandles;
 
 class OuterBench
 {
+    public const string VersionTag = "v1.0.0";
+
     const uint GENERIC_READ = 0x80000000;
     const uint GENERIC_WRITE = 0x40000000;
     const uint FILE_SHARE_READ = 1;
@@ -285,6 +294,7 @@ class OuterBench
         Console.WriteLine("  --scan        only report free-space layout, do not write");
         Console.WriteLine("  --keep        keep the test file");
         Console.WriteLine("  --help, -h    show this help");
+        Console.WriteLine("  --version, -v show version tag");
         Console.WriteLine();
         Console.WriteLine("Output is also saved to result\\<date>-<time>_outerbench_<drive>_<size>_...txt beside the exe.");
         Console.WriteLine();
@@ -994,6 +1004,7 @@ class OuterBench
         foreach (string a in args)
         {
             if (a == "--help" || a == "-h") { Usage(); return 0; }
+            if (a == "--version" || a == "-v") { Console.WriteLine("outerbench " + VersionTag); return 0; }
         }
 
         Options opt;
@@ -1018,6 +1029,7 @@ class OuterBench
         try
         {
             Console.WriteLine("Started: {0:yyyy-MM-dd HH:mm:ss}", DateTime.Now);
+            Console.WriteLine("Version: {0}", VersionTag);
             Console.WriteLine("Command: {0}", Environment.CommandLine);
             rc = Run(opt);
         }
