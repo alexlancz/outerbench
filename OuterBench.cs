@@ -11,8 +11,8 @@ using Microsoft.Win32.SafeHandles;
 [assembly: System.Reflection.AssemblyTitle("outerbench")]
 [assembly: System.Reflection.AssemblyProduct("outerbench")]
 [assembly: System.Reflection.AssemblyDescription("Contiguous outer-area disk speed benchmark")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
 [assembly: System.Reflection.AssemblyInformationalVersion(OuterBench.VersionTag)]
 
 // outerbench - create a contiguous test file in the outermost free area of a volume
@@ -28,13 +28,15 @@ using Microsoft.Win32.SafeHandles;
 //     --member-count N  RAID0 member disk count used to normalize speed (default 3)
 //     --runs N      measured runs per test (default 5; one warm-up run is discarded,
 //                   min and max are dropped before averaging when N >= 3)
-//     --thresholds F threshold CSV (default: outerbench_thresholds.csv beside the exe,
-//                   falls back to embedded defaults)
 //     --sweep       measure at each --step% position of the volume (default step 10:
 //                   10,20,...,90); each position picks the nearest free run
 //     --step N      sweep interval in percent (default 10)
 //     --scan        only print free-space layout, no writes (still needs admin for the bitmap)
 //     --keep        keep the test file
+//     --no-pause    do not wait for a key press before closing
+//     --version, -v print version tag
+//
+// Thresholds are embedded in this source (ThresholdTable); no external CSV is used.
 //
 // Output is mirrored to result\<yyyyMMdd-HHmmss>_outerbench_<drive>_<sizeGB>[ _sweep|_scan ].txt
 // beside the executable.
@@ -45,7 +47,7 @@ using Microsoft.Win32.SafeHandles;
 
 class OuterBench
 {
-    public const string VersionTag = "v1.0.0";
+    public const string VersionTag = "v1.0.1";
 
     const uint GENERIC_READ = 0x80000000;
     const uint GENERIC_WRITE = 0x40000000;
@@ -183,21 +185,24 @@ class OuterBench
         public double ReadQd8;
     }
 
+    // Per-disk thresholds in MB/s: { segMaxPct, writeQd1, writeContigQd8, readQd1, readQd8 }
+    static readonly double[][] ThresholdTable =
+    {
+        new double[] { 10, 195, 205, 210, 215 },
+        new double[] { 20, 190, 190, 205, 205 },
+        new double[] { 30, 180, 185, 195, 200 },
+        new double[] { 40, 175, 180, 185, 190 },
+        new double[] { 50, 165, 170, 180, 180 },
+        new double[] { 60, 160, 165, 170, 170 },
+        new double[] { 70, 145, 155, 160, 160 },
+        new double[] { 80, 140, 140, 150, 145 },
+        new double[] { 90, 115, 115, 125, 125 },
+        new double[] { 100, 105, 105, 115, 115 }
+    };
+
     static ThresholdRow[] DefaultThresholds()
     {
-        double[][] t = new double[][]
-        {
-            new double[] { 10, 195, 205, 210, 215 },
-            new double[] { 20, 190, 195, 205, 205 },
-            new double[] { 30, 180, 190, 195, 200 },
-            new double[] { 40, 175, 180, 185, 190 },
-            new double[] { 50, 165, 170, 180, 180 },
-            new double[] { 60, 160, 165, 170, 170 },
-            new double[] { 70, 145, 155, 160, 160 },
-            new double[] { 80, 140, 140, 150, 145 },
-            new double[] { 90, 115, 115, 125, 125 },
-            new double[] { 100, 105, 105, 115, 115 }
-        };
+        double[][] t = ThresholdTable;
         ThresholdRow[] rows = new ThresholdRow[t.Length];
         for (int i = 0; i < t.Length; i++)
         {
@@ -212,70 +217,6 @@ class OuterBench
         return rows;
     }
 
-    static ThresholdRow[] LoadThresholds(string path, out string error)
-    {
-        error = null;
-        try
-        {
-            List<ThresholdRow> rows = new List<ThresholdRow>();
-            foreach (string raw in File.ReadAllLines(path))
-            {
-                string line = raw.Trim();
-                if (line.Length == 0 || line.StartsWith("#")) continue;
-                string[] p = line.Split(',');
-                double[] v = new double[5];
-                bool numeric = p.Length >= 5;
-                if (numeric)
-                {
-                    for (int i = 0; i < 5; i++)
-                    {
-                        if (!double.TryParse(p[i].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out v[i]))
-                        {
-                            numeric = false;
-                            break;
-                        }
-                    }
-                }
-                if (!numeric)
-                {
-                    if (rows.Count == 0) continue;
-                    error = "invalid line: " + line;
-                    return null;
-                }
-                ThresholdRow r = new ThresholdRow();
-                r.SegMaxPct = v[0];
-                r.WriteQd1 = v[1];
-                r.WriteContigQd8 = v[2];
-                r.ReadQd1 = v[3];
-                r.ReadQd8 = v[4];
-                rows.Add(r);
-            }
-            if (rows.Count != 10) { error = "expected 10 rows, got " + rows.Count; return null; }
-            double prev = 0;
-            for (int i = 0; i < rows.Count; i++)
-            {
-                ThresholdRow r = rows[i];
-                if (r.SegMaxPct <= prev || r.WriteQd1 < 0 || r.WriteContigQd8 < 0 || r.ReadQd1 < 0 || r.ReadQd8 < 0)
-                {
-                    error = "invalid thresholds on row " + (i + 1);
-                    return null;
-                }
-                prev = r.SegMaxPct;
-            }
-            if (Math.Abs(rows[rows.Count - 1].SegMaxPct - 100.0) > 0.0001)
-            {
-                error = "last segment must end at 100";
-                return null;
-            }
-            return rows.ToArray();
-        }
-        catch (Exception e)
-        {
-            error = e.Message;
-            return null;
-        }
-    }
-
     static void Usage()
     {
         Console.WriteLine("outerbench - create a contiguous test file in the outermost free area and measure read/write speed");
@@ -288,14 +229,15 @@ class OuterBench
         Console.WriteLine("  --lcn HEX     force target start LCN");
         Console.WriteLine("  --member-count N  RAID0 member disk count used to normalize speed (default 3)");
         Console.WriteLine("  --runs N      measured runs per test (default 5; warm-up discarded, min/max dropped)");
-        Console.WriteLine("  --thresholds F threshold CSV (default: outerbench_thresholds.csv beside the exe)");
         Console.WriteLine("  --sweep       measure at every --step% position (default 10,20,...,90)");
         Console.WriteLine("  --step N      sweep interval in percent (default 10)");
         Console.WriteLine("  --scan        only report free-space layout, do not write");
         Console.WriteLine("  --keep        keep the test file");
+        Console.WriteLine("  --no-pause    do not wait for a key press before closing");
         Console.WriteLine("  --help, -h    show this help");
         Console.WriteLine("  --version, -v show version tag");
         Console.WriteLine();
+        Console.WriteLine("Thresholds are embedded in this program (no external CSV).");
         Console.WriteLine("Output is also saved to result\\<date>-<time>_outerbench_<drive>_<size>_...txt beside the exe.");
         Console.WriteLine();
         Console.WriteLine("Requires administrator privileges.");
@@ -353,7 +295,7 @@ class OuterBench
         public bool Sweep;
         public double StepPct = 10;
         public long ForceLcn = -1;
-        public string ThresholdPath;
+        public bool NoPause;
     }
 
     static bool IsOptionValue(string[] args, int i, out string error)
@@ -409,6 +351,7 @@ class OuterBench
                     case "--keep": opt.Keep = true; break;
                     case "--scan": opt.ScanOnly = true; break;
                     case "--sweep": opt.Sweep = true; break;
+                    case "--no-pause": opt.NoPause = true; break;
                     case "--step":
                         if (!IsOptionValue(args, i, out error)) return false;
                         if (!ParseDouble(a, args[++i], out opt.StepPct, out error)) return false;
@@ -420,10 +363,6 @@ class OuterBench
                     case "--member-count":
                         if (!IsOptionValue(args, i, out error)) return false;
                         if (!ParseInt(a, args[++i], out opt.MemberCount, out error)) return false;
-                        break;
-                    case "--thresholds":
-                        if (!IsOptionValue(args, i, out error)) return false;
-                        opt.ThresholdPath = args[++i];
                         break;
                     case "--lcn":
                         if (!IsOptionValue(args, i, out error)) return false;
@@ -999,7 +938,31 @@ class OuterBench
         return worst;
     }
 
+    static void PauseBeforeExit()
+    {
+        Console.WriteLine();
+        Console.WriteLine("Press any key to close / 按任意键关闭窗口...");
+        try
+        {
+            if (!Console.IsInputRedirected) Console.ReadKey(true);
+        }
+        catch (InvalidOperationException)
+        {
+            // no interactive console available; just exit
+        }
+    }
+
     static int Main(string[] args)
+    {
+        int rc = RunMain(args);
+        bool noPause = false;
+        foreach (string a in args)
+            if (a == "--no-pause") noPause = true;
+        if (!noPause) PauseBeforeExit();
+        return rc;
+    }
+
+    static int RunMain(string[] args)
     {
         foreach (string a in args)
         {
@@ -1032,6 +995,16 @@ class OuterBench
             Console.WriteLine("Version: {0}", VersionTag);
             Console.WriteLine("Command: {0}", Environment.CommandLine);
             rc = Run(opt);
+            if (!opt.ScanOnly)
+            {
+                string resultText = rc == 0 ? "Success" : (rc == 2 ? "Fail (INCONCLUSIVE)" : "Fail");
+                Console.WriteLine();
+                Console.WriteLine("Result: {0}", resultText);
+                if (logPath != null)
+                    Console.WriteLine("Details: {0}", Path.Combine("result", Path.GetFileName(logPath)));
+                else
+                    Console.WriteLine("Details: result log unavailable, see console output above.");
+            }
         }
         catch (Exception e)
         {
@@ -1060,34 +1033,8 @@ class OuterBench
         bool sweep = opt.Sweep;
         double stepPct = opt.StepPct;
         long forceLcn = opt.ForceLcn;
-        string thresholdPath = opt.ThresholdPath;
 
-        ThresholdRow[] thresholds;
-        string defaultThresholds = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "outerbench_thresholds.csv");
-        if (thresholdPath != null)
-        {
-            string err;
-            thresholds = LoadThresholds(thresholdPath, out err);
-            if (thresholds == null)
-            {
-                Console.WriteLine("cannot load thresholds {0}: {1}", thresholdPath, err);
-                return 2;
-            }
-        }
-        else if (File.Exists(defaultThresholds))
-        {
-            string err;
-            thresholds = LoadThresholds(defaultThresholds, out err);
-            if (thresholds == null)
-            {
-                Console.WriteLine("warning: ignoring {0}: {1}; using embedded thresholds", defaultThresholds, err);
-                thresholds = DefaultThresholds();
-            }
-        }
-        else
-        {
-            thresholds = DefaultThresholds();
-        }
+        ThresholdRow[] thresholds = DefaultThresholds();
         string vol = @"\\.\" + drive;
         string root = drive + @"\";
 

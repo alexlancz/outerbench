@@ -11,8 +11,7 @@ It is mainly intended to separate "hardware limit of the disk array" from "slowd
 | File | Description |
 |------|-------------|
 | `outerbench.exe` | Executable; run directly from an administrator command prompt |
-| `OuterBench.cs` | C# source; rebuild with the built-in `csc.exe` |
-| `outerbench_thresholds.csv` | 10-segment × 4-mode per-disk threshold table (editable; embedded defaults are used if missing) |
+| `OuterBench.cs` | C# source; rebuild with the built-in `csc.exe`; thresholds are embedded in the `ThresholdTable` array |
 | `README.md` | This document |
 
 Rebuild (no Visual Studio required):
@@ -55,13 +54,13 @@ Running `outerbench.exe` with no arguments uses the defaults `E: 1`.
 | `--lcn HEX` | Force the target start LCN (hexadecimal), skipping automatic search |
 | `--member-count N` | RAID0 member disk count used to convert whole-volume speed to speed per disk; default **3** |
 | `--runs N` | Measurement runs per test; default **5** (one warm-up run is discarded; when N≥3 the highest and lowest values are dropped before averaging) |
-| `--thresholds F` | Threshold CSV file; defaults to `outerbench_thresholds.csv` beside the executable, falling back to the embedded table if absent |
 | `--sweep` | Measure at every `--step`% position of the volume, relocating the test file to the nearest free run each time and printing a summary table |
 | `--step N` | Sweep interval in percent; default **10** (positions 10, 20, …, 90) |
 | `--scan` | Report free-space layout only, **write nothing** |
 | `--keep` | Keep the test file after testing |
+| `--no-pause` | Do not wait for a key press before closing (the default is to pause and show "Press any key to close"); automatically skipped when stdin is redirected |
 | `--help`, `-h` | Show usage and exit 0 |
-| `--version`, `-v` | Print version tag (e.g. `v1.0.0`) and exit 0; also embedded in the exe version resource and written to the result log header |
+| `--version`, `-v` | Print version tag (e.g. `v1.0.1`) and exit 0; also embedded in the exe version resource and written to the result log header |
 
 All console output is mirrored to `result\<yyyyMMdd-HHmmss>_outerbench_<drive>_<sizeGB>[_sweep|_scan].txt` beside the executable (the `result` directory is created automatically; a `_2`, `_3`… suffix is added if two runs start in the same second). Invalid arguments do not create a log file.
 
@@ -91,8 +90,8 @@ outerbench E: 1 --scan
 :: Force a specific start LCN (e.g., a known outer-track location)
 outerbench E: 1 --lcn 1479662b
 
-:: Use a custom threshold file and run each test 3 times
-outerbench E: 1 --runs 3 --thresholds my_thresholds.csv
+:: Run each test 3 times
+outerbench E: 1 --runs 3
 
 :: Sweep the whole volume at 10% intervals (10%, 20%, ..., 90%)
 outerbench E: 1 --sweep
@@ -203,8 +202,8 @@ PASS requires: all four modes satisfy speed_per_disk >= threshold
 | Position segment | Write qd1 | Write contig qd8 | Read qd1 | Read qd8 |
 |---|---|---|---|---|
 | 0–10% | 195 | 205 | 210 | 215 |
-| 10–20% | 190 | 195 | 205 | 205 |
-| 20–30% | 180 | 190 | 195 | 200 |
+| 10–20% | 190 | 190 | 205 | 205 |
+| 20–30% | 180 | 185 | 195 | 200 |
 | 30–40% | 175 | 180 | 185 | 190 |
 | 40–50% | 165 | 170 | 180 | 180 |
 | 50–60% | 160 | 165 | 170 | 170 |
@@ -215,27 +214,18 @@ PASS requires: all four modes satisfy speed_per_disk >= threshold
 
 Whole-volume threshold = table value × `--member-count`.
 
-### Custom Threshold File
+### Embedded Threshold Table
 
-`outerbench_thresholds.csv` format (10 data rows; `#` comment lines allowed):
+The thresholds are hard-coded in `OuterBench.cs` as `ThresholdTable` (10 rows × `{segMaxPct, writeQd1, writeContigQd8, readQd1, readQd8}`); no external CSV file is read. To change thresholds, edit `ThresholdTable` and rebuild the exe.
 
-```csv
-seg_max_pct,write_qd1,write_contig_qd8,read_qd1,read_qd8
-10,195,205,210,215
-20,190,195,205,205
-30,180,190,195,200
-40,175,180,185,190
-50,165,170,180,180
-60,160,165,170,170
-70,145,155,160,160
-80,140,140,150,145
-90,115,115,125,125
-100,105,105,115,115
+After a test run the tool prints a final summary such as:
+
+```
+Result: Success
+Details: result\20261230-153012_outerbench_E_1GB.txt
 ```
 
-- Must contain exactly 10 rows; `seg_max_pct` must be increasing and the last row must be 100.
-- By default the file `outerbench_thresholds.csv` beside the executable is loaded; if the file is missing or malformed, the tool warns and falls back to the embedded defaults.
-- When `--thresholds F` is explicitly specified and loading fails, the tool reports an error and exits with code 2.
+`Success` corresponds to exit code 0; `Fail` to 1; `Fail (INCONCLUSIVE)` to 2. `--scan`, `--help`, `--version` and argument errors do not print this summary. At exit the window stays open and waits for a key press unless `--no-pause` is given or stdin is redirected.
 
 ---
 
